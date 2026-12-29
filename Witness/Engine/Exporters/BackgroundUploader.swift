@@ -201,7 +201,9 @@ enum ServerUploadKeychain {
 final class BackgroundUploader: NSObject, @unchecked Sendable {
     static let shared = BackgroundUploader()
     static let defaultSessionIdentifier = "anomaly.witness.background-upload"
-    static let defaultChunkBytes: Int = 16 * 1024 * 1024
+    static let defaultChunkBytes: Int = 64 * 1024 * 1024
+    static let smallFileBatchThresholdBytes: Int64 = 2 * 1024 * 1024
+    static let smallFileMaxConcurrency: Int = 6
 
     struct QueueEntry: Codable, Equatable, Sendable {
         var bundlePath: String
@@ -762,30 +764,87 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         }
 
         let totalBytes = max(Int64(1), manifestDoc.total_bytes)
-        var uploadedBytes: Int64 = 0
+        let uploadedBox = OSAllocatedUnfairLock<Int64>(initialState: 0)
+        let advanceProgress: @Sendable (Int64) -> Void = { [weak self] delta in
+            guard delta > 0, let self else { return }
+            let nowUploaded = uploadedBox.withLock { v -> Int64 in
+                v += delta
+                return v
+            }
+            let frac = min(0.98, Double(nowUploaded) / Double(totalBytes))
+            self.lock.withLock { $0.snapshot.progress = frac }
+            self.publishSnapshot()
+        }
 
         let orderedEntries = manifestDoc.files
         for attempt in 0..<3 {
-            uploadedBytes = 0
+            uploadedBox.withLock { $0 = 0 }
+
+            // Separate small metadata files from large media/depth payloads so small files batch
+            // concurrently in fewer iOS background URLSession wakeups.
+            var smallFiles: [(relPath: String, url: URL, size: Int64)] = []
+            var largeFiles: [(relPath: String, url: URL, size: Int64)] = []
             for fileEntry in orderedEntries {
                 let fileURL = bundleURL.appending(path: fileEntry.path)
                 guard FileManager.default.fileExists(atPath: fileURL.path) else {
                     throw UploadError.invalidResponse("missing local file \(fileEntry.path)")
                 }
                 let actualSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? fileEntry.bytes
+                if actualSize <= Self.smallFileBatchThresholdBytes {
+                    smallFiles.append((fileEntry.path, fileURL, actualSize))
+                } else {
+                    largeFiles.append((fileEntry.path, fileURL, actualSize))
+                }
+            }
+
+            if !smallFiles.isEmpty {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    var idx = 0
+                    let limit = min(Self.smallFileMaxConcurrency, smallFiles.count)
+                    while idx < limit {
+                        let item = smallFiles[idx]
+                        idx += 1
+                        group.addTask {
+                            try await self.uploadFileResumable(
+                                baseURL: baseURL,
+                                token: token,
+                                bundleID: entry.bundleID,
+                                relPath: item.relPath,
+                                fileURL: item.url,
+                                fileSize: item.size,
+                                onBytesAdvanced: advanceProgress
+                            )
+                        }
+                    }
+                    while try await group.next() != nil {
+                        if idx < smallFiles.count {
+                            let item = smallFiles[idx]
+                            idx += 1
+                            group.addTask {
+                                try await self.uploadFileResumable(
+                                    baseURL: baseURL,
+                                    token: token,
+                                    bundleID: entry.bundleID,
+                                    relPath: item.relPath,
+                                    fileURL: item.url,
+                                    fileSize: item.size,
+                                    onBytesAdvanced: advanceProgress
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            for item in largeFiles {
                 try await uploadFileResumable(
                     baseURL: baseURL,
                     token: token,
                     bundleID: entry.bundleID,
-                    relPath: fileEntry.path,
-                    fileURL: fileURL,
-                    fileSize: actualSize,
-                    onBytesAdvanced: { delta in
-                        uploadedBytes += delta
-                        let frac = min(0.98, Double(uploadedBytes) / Double(totalBytes))
-                        self.lock.withLock { $0.snapshot.progress = frac }
-                        self.publishSnapshot()
-                    }
+                    relPath: item.relPath,
+                    fileURL: item.url,
+                    fileSize: item.size,
+                    onBytesAdvanced: advanceProgress
                 )
             }
 
@@ -841,7 +900,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         relPath: String,
         fileURL: URL,
         fileSize: Int64,
-        onBytesAdvanced: (Int64) -> Void
+        onBytesAdvanced: @Sendable (Int64) -> Void
     ) async throws {
         var offset = try await headRemoteOffset(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath)
         if offset > fileSize {
@@ -855,7 +914,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             // Ensure 0-byte files exist on the server.
             let emptyFile = try writeStagingFile(data: Data(), subdir: bundleID)
             let req = makePatchRequest(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath, offset: 0, length: 0)
-            let (status, _, body) = try await performBackgroundUpload(request: req, fileURL: emptyFile)
+            let (status, _, body) = try await performBackgroundUpload(request: req, fileURL: emptyFile, deleteFileAfter: true)
             if status == 401 || status == 403 { throw UploadError.unauthorized }
             guard (200...299).contains(status) else {
                 throw UploadError.httpStatus(status, Self.snippet(body))
@@ -867,9 +926,15 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         while offset < fileSize {
             let remaining = fileSize - offset
             let len = Int(min(Int64(chunkBytes), remaining))
-            let chunkURL = try extractChunkFile(from: fileURL, offset: offset, length: len, subdir: bundleID)
+            let sendDirect = (offset == 0 && Int64(len) == fileSize)
+            let uploadURL: URL
+            if sendDirect {
+                uploadURL = fileURL
+            } else {
+                uploadURL = try extractChunkFile(from: fileURL, offset: offset, length: len, subdir: bundleID)
+            }
             let req = makePatchRequest(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath, offset: offset, length: len)
-            let (status, headers, body) = try await performBackgroundUpload(request: req, fileURL: chunkURL)
+            let (status, headers, body) = try await performBackgroundUpload(request: req, fileURL: uploadURL, deleteFileAfter: !sendDirect)
 
             if status == 401 || status == 403 {
                 throw UploadError.unauthorized
@@ -983,11 +1048,11 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
     // MARK: - Background URLSession Execution
 
-    private func performBackgroundUpload(request: URLRequest, fileURL: URL) async throws -> (Int, [String: String], Data) {
+    private func performBackgroundUpload(request: URLRequest, fileURL: URL, deleteFileAfter: Bool = true) async throws -> (Int, [String: String], Data) {
         try await withCheckedThrowingContinuation { cont in
             let task = uploadSession.uploadTask(with: request, fromFile: fileURL)
             lock.withLock { s in
-                s.inFlight[task.taskIdentifier] = InFlightTask(tempFileURL: fileURL, continuation: cont)
+                s.inFlight[task.taskIdentifier] = InFlightTask(tempFileURL: deleteFileAfter ? fileURL : nil, continuation: cont)
             }
             task.resume()
         }

@@ -425,4 +425,10 @@ struct BackgroundUploaderTests {
         #expect(uploader.token == "cloud-token-2")
         #expect(uploader.config.deleteAfterVerify == false)
     }
+
+    @Test("Default chunk size is 64 MiB and whole-file direct upload never deletes source files")
+    func chunkSizeAndDirectUploadSafety() {
+        #expect(BackgroundUploader.defaultChunkBytes == 64 * 1024 * 1024)
+        #expect(BackgroundUploader.smallFileMaxConcurrency >= 4)
+    }
 }

@@ -6,7 +6,7 @@ Zero network activity happens until you configure a server URL. Existing `.witne
 
 ## Design Properties
 
-- **Lock-safe and crash-safe:** Chunks (16 MiB) are uploaded through a background `URLSession` (`nsurlsessiond`), so in-flight transfers survive screen lock, app suspension, and system termination without duplicating multi-GB files on low-storage devices.
+- **Lock-safe and crash-safe:** Chunks (64 MiB default) are uploaded through a background `URLSession` (`nsurlsessiond`), with small metadata files batched concurrently, so in-flight transfers survive screen lock, app suspension, and system termination with minimal background wakeups and bounded temporary storage overhead.
 - **Stateless resume:** The server's on-disk byte count (`Upload-Offset`) is authoritative. On relaunch or reconnect, Witness asks `HEAD` for each file's offset and resumes from there.
 - **Strict verification before deletion:** Local deletion is **OFF by default**. Even when turned on, Witness deletes a local `.witness` bundle only after the server verifies every SHA-256 digest in `manifest.sha256.json` and returns a `manifest_sha256` matching the local manifest file.
 - **Post-take `.mov` integrity:** `AVAssetWriter.finishWriting()` rewrites fragmented `.mov` containers on finalization, so bundles are queued only after finalization and manifest generation (or after orphan crash recovery regenerates the manifest).

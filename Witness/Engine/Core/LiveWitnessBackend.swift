@@ -5390,6 +5390,12 @@ final class LiveWitnessBackend: WitnessBackend {
         let pathsToSync: [String]? = relPaths.map { Array(Set($0 + ["info.json", "journal.jsonl"])).sorted() }
         if succeeded {
             await syncManifestAfterMutation(for: url, relPaths: hasManifest ? pathsToSync : nil, forceGenerate: !hasManifest)
+            if serverUploader.config.isConfigured && serverUploader.config.autoUpload {
+                if !FileManager.default.fileExists(atPath: url.appending(path: ManifestEngine.filename).path) {
+                    _ = await ManifestEngine.generate(for: url)
+                }
+                serverUploader.enqueueBundle(at: url)
+            }
         } else if hasManifest || !store.setup.files.computeManifest {
             await syncManifestAfterMutation(for: url, relPaths: pathsToSync ?? ["info.json", "journal.jsonl"], forceGenerate: false)
         }
