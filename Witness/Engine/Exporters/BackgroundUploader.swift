@@ -314,14 +314,20 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         self.chunkBytes = max(4096, chunkBytes)
         self.tokenLoader = tokenLoader ?? { ServerUploadKeychain.loadToken() }
         self.tokenSaver = tokenSaver ?? { _ = ServerUploadKeychain.saveToken($0) }
-        self.cloudLoader = cloudLoader ?? (useBackgroundSession ? { ServerUploadCloudKeychain.read() } : { nil })
-        self.cloudSaver = cloudSaver ?? (useBackgroundSession ? { pairing in
-            if let pairing {
-                _ = ServerUploadCloudKeychain.write(pairing)
-            } else {
-                ServerUploadCloudKeychain.delete()
+        let defaultCloudLoader: @Sendable () -> ServerUploadCloudPairing? = useBackgroundSession
+            ? { @Sendable in ServerUploadCloudKeychain.read() }
+            : { @Sendable in nil }
+        let defaultCloudSaver: @Sendable (ServerUploadCloudPairing?) -> Void = useBackgroundSession
+            ? { @Sendable pairing in
+                if let pairing {
+                    _ = ServerUploadCloudKeychain.write(pairing)
+                } else {
+                    ServerUploadCloudKeychain.delete()
+                }
             }
-        } : { _ in })
+            : { @Sendable _ in }
+        self.cloudLoader = cloudLoader ?? defaultCloudLoader
+        self.cloudSaver = cloudSaver ?? defaultCloudSaver
 
         let appSupport = queueDirectory ?? (
             FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -418,7 +424,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
                     deleteAfterVerify: newConfig.deleteAfterVerify,
                     autoSendLogsOnError: newConfig.autoSendLogsOnError,
                     allowCellular: newConfig.allowCellular,
-                    updatedAt: Date()
+                    updatedAt: Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
                 )
                 cloudSaver(pairing)
                 Self.saveLastCloudSync(pairing, to: defaults)

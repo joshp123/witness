@@ -52,8 +52,10 @@ enum WitnessPair {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             var pairing = try decoder.decode(ServerUploadCloudPairing.self, from: raw)
-            if pairing.updatedAt == nil {
-                pairing.updatedAt = Date()
+            if let ts = pairing.updatedAt {
+                pairing.updatedAt = Date(timeIntervalSince1970: floor(ts.timeIntervalSince1970))
+            } else {
+                pairing.updatedAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
             }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
