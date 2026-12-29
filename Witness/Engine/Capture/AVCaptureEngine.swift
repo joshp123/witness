@@ -3362,10 +3362,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
         if let mc = s as? AVCaptureMultiCamSession {
             let spCost = Double(mc.systemPressureCost)
-            guard spCost <= 1.0 else {
-                outcome.reason = "systemPressureCost \(String(format: "%.2f", spCost)) > 1.0"
-                rejectCandidateSession(s, outcome: outcome)
-                return outcome
+            if spCost > 1.0 {
+                // Apple documents systemPressureCost > 1.0 as runnable for shorter takes; live
+                // systemPressureState/thermal monitoring handles throttling if the phone actually warms up.
+                AppLogger.info("capture", "allowing Multi-Cam with systemPressureCost \(String(format: "%.2f", spCost)) > 1.0 (hardwareCost \(String(format: "%.2f", cost)))")
             }
         }
 
@@ -3490,7 +3490,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         let cost = multi.hardwareCost
         let spCost = multi.systemPressureCost
-        if commitOK, addedInput, tuned, cost <= 1.0, spCost <= 1.0, output.connection(with: .depthData) != nil {
+        if commitOK, addedInput, tuned, cost <= 1.0, output.connection(with: .depthData) != nil {
+            if spCost > 1.0 {
+                AppLogger.info("capture", "attached standalone LiDAR with elevated systemPressureCost \(String(format: "%.2f", spCost)) (hardwareCost \(String(format: "%.2f", cost)))")
+            }
             return "ok"
         }
         output.setDelegate(nil, callbackQueue: nil)
