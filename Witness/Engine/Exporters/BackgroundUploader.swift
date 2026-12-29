@@ -1453,13 +1453,13 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             } else {
                 offset = expectedNext
             }
-            let remaining = reportedBox.withLock { sent -> Int64 in
+            let uncredited = reportedBox.withLock { sent -> Int64 in
                 let rem = max(Int64(0), expectedLen - sent)
                 sent = expectedLen
                 return rem
             }
-            if remaining > 0 {
-                onBytesAdvanced(remaining, true)
+            if uncredited > 0 {
+                onBytesAdvanced(uncredited, true)
             }
         }
     }
