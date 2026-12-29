@@ -1,13 +1,18 @@
 import Foundation
 import Security
 import os
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Server Upload Configuration & Status
 
 /// User configuration for optional post-take background upload to a self-hosted HTTP receiver.
-/// Disabled by default (empty `serverURL`); zero network activity occurs until configured.
+/// Disabled by default (empty URLs); zero network activity occurs until configured.
 struct ServerUploadConfig: Codable, Equatable, Sendable {
     var serverURL: String = ""
+    /// Optional local LAN URL preferred when reachable (bypasses VPN extensions on home Wi-Fi).
+    var localServerURL: String = ""
     var autoUpload: Bool = false
     /// Strict opt-in: deletes local `.witness` bundles ONLY after the server verifies every SHA-256
     /// in `manifest.sha256.json` and returns a matching `manifest_sha256`.
@@ -18,8 +23,38 @@ struct ServerUploadConfig: Codable, Equatable, Sendable {
 
     static let defaultsKey = "witness.serverUpload.config.v1"
 
-    var normalizedBaseURL: URL? {
-        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    enum CodingKeys: String, CodingKey {
+        case serverURL, localServerURL, autoUpload, deleteAfterVerify, autoSendLogsOnError, allowCellular
+    }
+
+    init(
+        serverURL: String = "",
+        localServerURL: String = "",
+        autoUpload: Bool = false,
+        deleteAfterVerify: Bool = false,
+        autoSendLogsOnError: Bool = true,
+        allowCellular: Bool = false
+    ) {
+        self.serverURL = serverURL
+        self.localServerURL = localServerURL
+        self.autoUpload = autoUpload
+        self.deleteAfterVerify = deleteAfterVerify
+        self.autoSendLogsOnError = autoSendLogsOnError
+        self.allowCellular = allowCellular
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverURL = try c.decodeIfPresent(String.self, forKey: .serverURL) ?? ""
+        self.localServerURL = try c.decodeIfPresent(String.self, forKey: .localServerURL) ?? ""
+        self.autoUpload = try c.decodeIfPresent(Bool.self, forKey: .autoUpload) ?? false
+        self.deleteAfterVerify = try c.decodeIfPresent(Bool.self, forKey: .deleteAfterVerify) ?? false
+        self.autoSendLogsOnError = try c.decodeIfPresent(Bool.self, forKey: .autoSendLogsOnError) ?? true
+        self.allowCellular = try c.decodeIfPresent(Bool.self, forKey: .allowCellular) ?? false
+    }
+
+    static func normalizeURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let withoutTrailing = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
         guard let url = URL(string: withoutTrailing),
@@ -31,7 +66,9 @@ struct ServerUploadConfig: Codable, Equatable, Sendable {
         return url
     }
 
-    var isConfigured: Bool { normalizedBaseURL != nil }
+    var normalizedBaseURL: URL? { Self.normalizeURL(serverURL) }
+    var normalizedLocalBaseURL: URL? { Self.normalizeURL(localServerURL) }
+    var isConfigured: Bool { normalizedBaseURL != nil || normalizedLocalBaseURL != nil }
 
     static func load(from defaults: UserDefaults = .standard) -> ServerUploadConfig {
         guard let data = defaults.data(forKey: defaultsKey),
@@ -53,9 +90,14 @@ struct ServerUploadSnapshot: Equatable, Sendable {
     var isUploading: Bool = false
     var isSyncedFromCloudKeychain: Bool = false
     var activeBundleName: String?
+    var activeRoute: String?
     var pendingCount: Int = 0
     var completedCount: Int = 0
     var progress: Double = 0
+    var uploadedBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+    var bytesPerSecond: Double = 0
+    var etaSeconds: Double?
     var lastStatus: String?
     var lastError: String?
     var lastLogUploadAt: Date?
@@ -64,6 +106,7 @@ struct ServerUploadSnapshot: Equatable, Sendable {
 /// Synchronisable iCloud Keychain payload shared between macOS pairing tools and signed iOS builds.
 struct ServerUploadCloudPairing: Codable, Equatable, Sendable {
     var serverURL: String
+    var localServerURL: String? = nil
     var token: String
     var autoUpload: Bool
     var deleteAfterVerify: Bool
@@ -74,6 +117,7 @@ struct ServerUploadCloudPairing: Codable, Equatable, Sendable {
     func asConfig() -> ServerUploadConfig {
         ServerUploadConfig(
             serverURL: serverURL,
+            localServerURL: localServerURL ?? "",
             autoUpload: autoUpload,
             deleteAfterVerify: deleteAfterVerify,
             autoSendLogsOnError: autoSendLogsOnError,
@@ -202,6 +246,8 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
     static let shared = BackgroundUploader()
     static let defaultSessionIdentifier = "anomaly.witness.background-upload"
     static let defaultChunkBytes: Int = 64 * 1024 * 1024
+    static let rangeChunkBytes: Int = 16 * 1024 * 1024
+    static let rangeMaxConcurrency: Int = 4
     static let smallFileBatchThresholdBytes: Int64 = 2 * 1024 * 1024
     static let smallFileMaxConcurrency: Int = 6
 
@@ -217,6 +263,28 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         var ok: Bool
         var version: Int?
         var free_bytes: Int64?
+        var supports_ranges: Bool?
+        var max_patch_bytes: Int64?
+    }
+
+    struct ResolvedEndpoint: Sendable {
+        let baseURL: URL
+        let routeLabel: String
+        let supportsRanges: Bool
+        let maxPatchBytes: Int64?
+        let freeBytes: Int64?
+    }
+
+    struct ByteRange: Equatable, Sendable {
+        let start: Int64
+        let end: Int64
+    }
+
+    struct ChunkTaskSpec: Sendable {
+        let relPath: String
+        let fileURL: URL
+        let offset: Int64
+        let length: Int
     }
 
     struct VerifyResponse: Decodable, Sendable {
@@ -288,7 +356,11 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
     private let cloudSaver: @Sendable (ServerUploadCloudPairing?) -> Void
     private let delegateQueue: OperationQueue
     private var uploadSession: URLSession!
+    private let foregroundSession: URLSession
     private let controlSession: URLSession
+    private let isForegroundLock = OSAllocatedUnfairLock<Bool>(initialState: true)
+    private let rangeChunkSize: Int
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private static let lastCloudSyncKey = "witness.serverUpload.lastCloudSync.v1"
 
@@ -317,6 +389,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         self.sessionIdentifier = sessionIdentifier
         self.useBackgroundSession = useBackgroundSession
         self.chunkBytes = max(4096, chunkBytes)
+        self.rangeChunkSize = max(4096, min(chunkBytes, Self.rangeChunkBytes))
         self.tokenLoader = tokenLoader ?? { ServerUploadKeychain.loadToken() }
         self.tokenSaver = tokenSaver ?? { _ = ServerUploadKeychain.saveToken($0) }
         let defaultCloudLoader: @Sendable () -> ServerUploadCloudPairing? = useBackgroundSession
@@ -366,9 +439,49 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         ctrlCfg.waitsForConnectivity = false
         self.controlSession = URLSession(configuration: ctrlCfg)
 
+        let fgCfg = URLSessionConfiguration.default
+        fgCfg.urlCache = nil
+        fgCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        fgCfg.httpMaximumConnectionsPerHost = 6
+        fgCfg.timeoutIntervalForRequest = 60
+        fgCfg.timeoutIntervalForResource = 60 * 60
+        fgCfg.allowsCellularAccess = cfg.allowCellular
+        fgCfg.allowsExpensiveNetworkAccess = cfg.allowCellular
+        fgCfg.allowsConstrainedNetworkAccess = cfg.allowCellular
+        self.foregroundSession = URLSession(configuration: fgCfg)
+
         super.init()
         self.uploadSession = makeUploadSession(allowCellular: cfg.allowCellular)
+        installLifecycleObservers()
         syncFromCloudKeychain()
+    }
+
+    deinit {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func installLifecycleObservers() {
+        #if canImport(UIKit)
+        guard useBackgroundSession else { return }
+        let fgHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+            guard let self else { return }
+            self.isForegroundLock.withLock { $0 = true }
+            self.resumePendingIfConfigured()
+        }
+        let bgHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+            self?.isForegroundLock.withLock { $0 = false }
+        }
+        let nc = NotificationCenter.default
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil, using: fgHandler))
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil, using: fgHandler))
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil, using: bgHandler))
+        #endif
+    }
+
+    private var isForeground: Bool {
+        isForegroundLock.withLock { $0 }
     }
 
     private func makeUploadSession(allowCellular: Bool) -> URLSession {
@@ -424,6 +537,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             if newConfig.isConfigured {
                 let pairing = ServerUploadCloudPairing(
                     serverURL: newConfig.serverURL,
+                    localServerURL: newConfig.localServerURL.isEmpty ? nil : newConfig.localServerURL,
                     token: effectiveToken,
                     autoUpload: newConfig.autoUpload,
                     deleteAfterVerify: newConfig.deleteAfterVerify,
@@ -512,18 +626,55 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         resumePendingIfConfigured()
     }
 
-    /// Tests connectivity and bearer auth against `GET /v1/health`. Returns server free bytes if reported.
-    func testConnection(config overrideConfig: ServerUploadConfig? = nil, token overrideToken: String? = nil) async -> Result<Int64?, Error> {
+    /// Probes `localServerURL` first (fast LAN timeout) then falls back to `serverURL`.
+    func resolveEndpoint(
+        config overrideConfig: ServerUploadConfig? = nil,
+        token overrideToken: String? = nil,
+        localTimeout: TimeInterval = 2.5,
+        remoteTimeout: TimeInterval = 12.0
+    ) async -> Result<ResolvedEndpoint, Error> {
         let (cfg, tok) = lock.withLock { ($0.config, $0.token) }
         let effectiveCfg = overrideConfig ?? cfg
         let effectiveTok = (overrideToken ?? tok).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let base = effectiveCfg.normalizedBaseURL else {
+
+        let localURL = effectiveCfg.normalizedLocalBaseURL
+        let remoteURL = effectiveCfg.normalizedBaseURL
+        guard localURL != nil || remoteURL != nil else {
             return .failure(UploadError.notConfigured)
         }
+
+        var localError: Error?
+        if let localURL {
+            switch await probeHealth(base: localURL, token: effectiveTok, timeout: localTimeout, routeLabel: "Local LAN") {
+            case .success(let resolved):
+                lock.withLock { $0.snapshot.activeRoute = resolved.routeLabel }
+                publishSnapshot()
+                return .success(resolved)
+            case .failure(let err):
+                if case UploadError.unauthorized = err { return .failure(err) }
+                localError = err
+            }
+        }
+
+        if let remoteURL {
+            switch await probeHealth(base: remoteURL, token: effectiveTok, timeout: remoteTimeout, routeLabel: "Remote") {
+            case .success(let resolved):
+                lock.withLock { $0.snapshot.activeRoute = resolved.routeLabel }
+                publishSnapshot()
+                return .success(resolved)
+            case .failure(let err):
+                return .failure(err)
+            }
+        }
+
+        return .failure(localError ?? UploadError.notConfigured)
+    }
+
+    private func probeHealth(base: URL, token: String, timeout: TimeInterval, routeLabel: String) async -> Result<ResolvedEndpoint, Error> {
         var req = URLRequest(url: base.appending(path: "v1/health"))
         req.httpMethod = "GET"
-        req.timeoutInterval = 15
-        applyAuth(&req, token: effectiveTok)
+        req.timeoutInterval = timeout
+        applyAuth(&req, token: token)
         do {
             let (data, resp) = try await controlSession.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
@@ -539,9 +690,25 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             guard decoded.ok else {
                 return .failure(UploadError.invalidResponse("ok=false"))
             }
-            return .success(decoded.free_bytes)
+            return .success(ResolvedEndpoint(
+                baseURL: base,
+                routeLabel: routeLabel,
+                supportsRanges: decoded.supports_ranges ?? false,
+                maxPatchBytes: decoded.max_patch_bytes,
+                freeBytes: decoded.free_bytes
+            ))
         } catch {
             return .failure(error)
+        }
+    }
+
+    /// Tests connectivity and bearer auth against `GET /v1/health` (LAN first, then remote fallback).
+    func testConnection(config overrideConfig: ServerUploadConfig? = nil, token overrideToken: String? = nil) async -> Result<Int64?, Error> {
+        switch await resolveEndpoint(config: overrideConfig, token: overrideToken) {
+        case .success(let resolved):
+            return .success(resolved.freeBytes)
+        case .failure(let err):
+            return .failure(err)
         }
     }
 
@@ -620,8 +787,19 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             }
             return (s.config, s.token, true)
         }
-        guard allowed, let base = cfg.normalizedBaseURL else {
+        guard allowed else {
             return force ? .failure(UploadError.notConfigured) : .success(())
+        }
+        let base: URL
+        switch await resolveEndpoint(config: cfg, token: tok, localTimeout: 2.0, remoteTimeout: 10.0) {
+        case .success(let resolved):
+            base = resolved.baseURL
+        case .failure(let err):
+            if let fallback = cfg.normalizedBaseURL ?? cfg.normalizedLocalBaseURL {
+                base = fallback
+            } else {
+                return force ? .failure(err) : .success(())
+            }
         }
 
         await AppLogger.shared.flush()
@@ -645,8 +823,13 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         applyAuth(&req, token: tok)
 
         do {
-            let tempFile = try writeStagingFile(data: payload, subdir: "logs")
-            let (status, _, body) = try await performBackgroundUpload(request: req, fileURL: tempFile)
+            let (status, _, body): (Int, [String: String], Data)
+            if isForeground {
+                (status, _, body) = try await performForegroundUpload(request: req, data: payload)
+            } else {
+                let tempFile = try writeStagingFile(data: payload, subdir: "logs")
+                (status, _, body) = try await performBackgroundUpload(request: req, fileURL: tempFile)
+            }
             if status == 401 || status == 403 {
                 return .failure(UploadError.unauthorized)
             }
@@ -684,6 +867,8 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
                 s.isPumping = false
                 s.snapshot.isUploading = false
                 s.snapshot.activeBundleName = nil
+                s.snapshot.bytesPerSecond = 0
+                s.snapshot.etaSeconds = nil
                 s.snapshot.pendingCount = s.queue.count
             }
             publishSnapshot()
@@ -783,10 +968,35 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         publishSnapshot()
     }
 
-    /// Uploads a single `.witness` bundle with full resume and server-side SHA-256 verification.
-    /// Exposed internally for deterministic testing.
+    /// Uploads a single `.witness` bundle with automatic LAN-first routing, parallel range writes
+    /// when supported, foreground zero-copy streaming with seamless background handoff, and
+    /// server-side SHA-256 verification. Exposed internally for deterministic testing.
     func uploadSingleBundle(entry: QueueEntry, config: ServerUploadConfig, token: String) async throws {
-        guard let baseURL = config.normalizedBaseURL else { throw UploadError.notConfigured }
+        let endpoint: ResolvedEndpoint
+        switch await resolveEndpoint(config: config, token: token) {
+        case .success(let resolved):
+            endpoint = resolved
+        case .failure(let err):
+            if case UploadError.unauthorized = err { throw err }
+            guard let fallback = config.normalizedBaseURL ?? config.normalizedLocalBaseURL else {
+                throw err
+            }
+            endpoint = ResolvedEndpoint(
+                baseURL: fallback,
+                routeLabel: config.normalizedLocalBaseURL == fallback ? "Local LAN" : "Remote",
+                supportsRanges: false,
+                maxPatchBytes: nil,
+                freeBytes: nil
+            )
+        }
+        let baseURL = endpoint.baseURL
+        let useRanges = endpoint.supportsRanges
+        let effectiveRangeChunk: Int = {
+            if let serverMax = endpoint.maxPatchBytes, serverMax >= 4096 {
+                return Int(min(Int64(rangeChunkSize), serverMax))
+            }
+            return rangeChunkSize
+        }()
         let bundleURL = URL(fileURLWithPath: entry.bundlePath)
 
         // Ensure manifest exists (recovered bundles have their stale manifest removed by TakeRecovery).
@@ -800,24 +1010,51 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         }
 
         let totalBytes = max(Int64(1), manifestDoc.total_bytes)
-        let uploadedBox = OSAllocatedUnfairLock<Int64>(initialState: 0)
-        let advanceProgress: @Sendable (Int64) -> Void = { [weak self] delta in
+        struct ProgressState {
+            var uploaded: Int64 = 0
+            var samples: [(t: Date, bytes: Int64)] = []
+            var lastPublish: Date = .distantPast
+        }
+        let progressBox = OSAllocatedUnfairLock<ProgressState>(initialState: ProgressState())
+        let advanceProgress: @Sendable (Int64, Bool) -> Void = { [weak self] delta, countInSpeed in
             guard delta > 0, let self else { return }
-            let nowUploaded = uploadedBox.withLock { v -> Int64 in
-                v += delta
-                return v
+            let now = Date()
+            let (nowUploaded, bps, shouldPublish) = progressBox.withLock { st -> (Int64, Double, Bool) in
+                st.uploaded += delta
+                if countInSpeed {
+                    st.samples.append((now, delta))
+                }
+                let cutoff = now.addingTimeInterval(-6.0)
+                st.samples.removeAll { $0.t < cutoff }
+                var rate = 0.0
+                if let oldest = st.samples.first {
+                    let window = max(0.5, now.timeIntervalSince(oldest.t))
+                    let sum = st.samples.reduce(Int64(0)) { $0 + $1.bytes }
+                    rate = Double(sum) / window
+                }
+                let publish = now.timeIntervalSince(st.lastPublish) >= 0.35 || st.uploaded >= totalBytes
+                if publish { st.lastPublish = now }
+                return (st.uploaded, rate, publish)
             }
+            guard shouldPublish else { return }
             let frac = min(0.98, Double(nowUploaded) / Double(totalBytes))
-            self.lock.withLock { $0.snapshot.progress = frac }
+            let remaining = max(Int64(0), totalBytes - nowUploaded)
+            let eta: Double? = bps > 1024 ? Double(remaining) / bps : nil
+            self.lock.withLock { s in
+                s.snapshot.progress = frac
+                s.snapshot.uploadedBytes = nowUploaded
+                s.snapshot.totalBytes = totalBytes
+                s.snapshot.bytesPerSecond = bps
+                s.snapshot.etaSeconds = eta
+                s.snapshot.activeRoute = endpoint.routeLabel
+            }
             self.publishSnapshot()
         }
 
         let orderedEntries = manifestDoc.files
         for attempt in 0..<3 {
-            uploadedBox.withLock { $0 = 0 }
+            progressBox.withLock { $0 = ProgressState() }
 
-            // Separate small metadata files from large media/depth payloads so small files batch
-            // concurrently in fewer iOS background URLSession wakeups.
             var smallFiles: [(relPath: String, url: URL, size: Int64)] = []
             var largeFiles: [(relPath: String, url: URL, size: Int64)] = []
             for fileEntry in orderedEntries {
@@ -872,16 +1109,80 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
                 }
             }
 
-            for item in largeFiles {
-                try await uploadFileResumable(
-                    baseURL: baseURL,
-                    token: token,
-                    bundleID: entry.bundleID,
-                    relPath: item.relPath,
-                    fileURL: item.url,
-                    fileSize: item.size,
-                    onBytesAdvanced: advanceProgress
-                )
+            if useRanges && !largeFiles.isEmpty {
+                // Plan missing 16 MiB ranges across all large files and pump 4 concurrent streams.
+                var tasks: [ChunkTaskSpec] = []
+                for item in largeFiles {
+                    let remote = try await headRemoteState(baseURL: baseURL, token: token, bundleID: entry.bundleID, relPath: item.relPath)
+                    let maxEnd = remote.ranges.map(\.end).max() ?? remote.offset
+                    let completedRanges: [ByteRange]
+                    if maxEnd > item.size {
+                        try await deleteRemoteFile(baseURL: baseURL, token: token, bundleID: entry.bundleID, relPath: item.relPath)
+                        completedRanges = []
+                    } else if !remote.ranges.isEmpty {
+                        completedRanges = remote.ranges
+                    } else if remote.offset > 0 {
+                        completedRanges = [ByteRange(start: 0, end: min(remote.offset, item.size))]
+                    } else {
+                        completedRanges = []
+                    }
+                    let alreadyUploaded = completedRanges.reduce(Int64(0)) { $0 + max(0, min($1.end, item.size) - max(0, $1.start)) }
+                    if alreadyUploaded > 0 {
+                        advanceProgress(alreadyUploaded, false)
+                    }
+                    let missing = Self.missingRanges(fileSize: item.size, completed: completedRanges, chunkBytes: effectiveRangeChunk)
+                    for slice in missing {
+                        tasks.append(ChunkTaskSpec(relPath: item.relPath, fileURL: item.url, offset: slice.offset, length: slice.length))
+                    }
+                }
+
+                if !tasks.isEmpty {
+                    let allTasks = tasks
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        var idx = 0
+                        let limit = min(Self.rangeMaxConcurrency, allTasks.count)
+                        while idx < limit {
+                            let spec = allTasks[idx]
+                            idx += 1
+                            group.addTask {
+                                try await self.uploadRangeSlice(
+                                    baseURL: baseURL,
+                                    token: token,
+                                    bundleID: entry.bundleID,
+                                    spec: spec,
+                                    onBytesAdvanced: advanceProgress
+                                )
+                            }
+                        }
+                        while try await group.next() != nil {
+                            if idx < allTasks.count {
+                                let spec = allTasks[idx]
+                                idx += 1
+                                group.addTask {
+                                    try await self.uploadRangeSlice(
+                                        baseURL: baseURL,
+                                        token: token,
+                                        bundleID: entry.bundleID,
+                                        spec: spec,
+                                        onBytesAdvanced: advanceProgress
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for item in largeFiles {
+                    try await uploadFileResumable(
+                        baseURL: baseURL,
+                        token: token,
+                        bundleID: entry.bundleID,
+                        relPath: item.relPath,
+                        fileURL: item.url,
+                        fileSize: item.size,
+                        onBytesAdvanced: advanceProgress
+                    )
+                }
             }
 
             // Upload manifest.sha256.json LAST so server never sees a manifest before its payloads.
@@ -893,7 +1194,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
                 relPath: ManifestEngine.filename,
                 fileURL: manifestURL,
                 fileSize: manifestSize,
-                onBytesAdvanced: { _ in }
+                onBytesAdvanced: { _, _ in }
             )
 
             // Ask server to verify every SHA-256 and atomically commit the bundle.
@@ -905,7 +1206,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             )
 
             if verify.status == "verified" || verify.status == "replicated" {
-                AppLogger.info("upload", "verified \(entry.bundleName) on server (\(verify.files ?? manifestDoc.files.count) files)")
+                AppLogger.info("upload", "verified \(entry.bundleName) on server via \(endpoint.routeLabel) (\(verify.files ?? manifestDoc.files.count) files)")
                 try await maybeDeleteLocalBundle(
                     bundleURL: bundleURL,
                     manifestURL: manifestURL,
@@ -929,6 +1230,90 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         }
     }
 
+    static func parseRangesHeader(_ raw: String?) -> [ByteRange] {
+        guard let raw, !raw.isEmpty else { return [] }
+        var out: [ByteRange] = []
+        for token in raw.split(separator: ",") {
+            let pair = token.trimmingCharacters(in: .whitespaces).split(separator: "-")
+            guard pair.count == 2,
+                  let s = Int64(pair[0]),
+                  let e = Int64(pair[1]),
+                  e > s, s >= 0 else { continue }
+            out.append(ByteRange(start: s, end: e))
+        }
+        out.sort { $0.start < $1.start }
+        var merged: [ByteRange] = []
+        for r in out {
+            if let last = merged.last, r.start <= last.end {
+                merged[merged.count - 1] = ByteRange(start: last.start, end: max(last.end, r.end))
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
+    }
+
+    static func missingRanges(fileSize: Int64, completed: [ByteRange], chunkBytes: Int) -> [(offset: Int64, length: Int)] {
+        guard fileSize > 0 else { return [] }
+        let step = max(4096, chunkBytes)
+        let sorted = completed
+            .filter { $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+        var gaps: [ByteRange] = []
+        var cursor: Int64 = 0
+        for r in sorted {
+            let s = max(cursor, min(r.start, fileSize))
+            if s > cursor {
+                gaps.append(ByteRange(start: cursor, end: s))
+            }
+            cursor = max(cursor, min(r.end, fileSize))
+        }
+        if cursor < fileSize {
+            gaps.append(ByteRange(start: cursor, end: fileSize))
+        }
+        var chunks: [(offset: Int64, length: Int)] = []
+        for gap in gaps {
+            var pos = gap.start
+            while pos < gap.end {
+                let len = Int(min(Int64(step), gap.end - pos))
+                chunks.append((offset: pos, length: len))
+                pos += Int64(len)
+            }
+        }
+        return chunks
+    }
+
+    private func uploadRangeSlice(
+        baseURL: URL,
+        token: String,
+        bundleID: String,
+        spec: ChunkTaskSpec,
+        onBytesAdvanced: @Sendable (Int64, Bool) -> Void
+    ) async throws {
+        let req = makePatchRequest(
+            baseURL: baseURL,
+            token: token,
+            bundleID: bundleID,
+            relPath: spec.relPath,
+            offset: spec.offset,
+            length: spec.length,
+            rangeMode: true
+        )
+        let (status, _, body) = try await performSmartSliceUpload(
+            request: req,
+            sourceURL: spec.fileURL,
+            offset: spec.offset,
+            length: spec.length,
+            bundleID: bundleID,
+            sendDirectWholeFile: false
+        )
+        if status == 401 || status == 403 { throw UploadError.unauthorized }
+        guard (200...299).contains(status) else {
+            throw UploadError.httpStatus(status, Self.snippet(body))
+        }
+        onBytesAdvanced(Int64(spec.length), true)
+    }
+
     private func uploadFileResumable(
         baseURL: URL,
         token: String,
@@ -936,7 +1321,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         relPath: String,
         fileURL: URL,
         fileSize: Int64,
-        onBytesAdvanced: @Sendable (Int64) -> Void
+        onBytesAdvanced: @Sendable (Int64, Bool) -> Void
     ) async throws {
         var offset = try await headRemoteOffset(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath)
         if offset > fileSize {
@@ -944,13 +1329,17 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             offset = 0
         }
         if offset > 0 {
-            onBytesAdvanced(min(offset, fileSize))
+            onBytesAdvanced(min(offset, fileSize), false)
         }
         if fileSize == 0 && offset == 0 {
-            // Ensure 0-byte files exist on the server.
-            let emptyFile = try writeStagingFile(data: Data(), subdir: bundleID)
             let req = makePatchRequest(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath, offset: 0, length: 0)
-            let (status, _, body) = try await performBackgroundUpload(request: req, fileURL: emptyFile, deleteFileAfter: true)
+            let (status, _, body): (Int, [String: String], Data)
+            if isForeground {
+                (status, _, body) = try await performForegroundUpload(request: req, data: Data())
+            } else {
+                let emptyFile = try writeStagingFile(data: Data(), subdir: bundleID)
+                (status, _, body) = try await performBackgroundUpload(request: req, fileURL: emptyFile, deleteFileAfter: true)
+            }
             if status == 401 || status == 403 { throw UploadError.unauthorized }
             guard (200...299).contains(status) else {
                 throw UploadError.httpStatus(status, Self.snippet(body))
@@ -963,14 +1352,15 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             let remaining = fileSize - offset
             let len = Int(min(Int64(chunkBytes), remaining))
             let sendDirect = (offset == 0 && Int64(len) == fileSize)
-            let uploadURL: URL
-            if sendDirect {
-                uploadURL = fileURL
-            } else {
-                uploadURL = try extractChunkFile(from: fileURL, offset: offset, length: len, subdir: bundleID)
-            }
             let req = makePatchRequest(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath, offset: offset, length: len)
-            let (status, headers, body) = try await performBackgroundUpload(request: req, fileURL: uploadURL, deleteFileAfter: !sendDirect)
+            let (status, headers, body) = try await performSmartSliceUpload(
+                request: req,
+                sourceURL: fileURL,
+                offset: offset,
+                length: len,
+                bundleID: bundleID,
+                sendDirectWholeFile: sendDirect
+            )
 
             if status == 401 || status == 403 {
                 throw UploadError.unauthorized
@@ -983,7 +1373,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
                 if let serverOffStr = headers["upload-offset"], let serverOff = Int64(serverOffStr), serverOff >= 0 {
                     let prev = offset
                     offset = serverOff
-                    if offset > prev { onBytesAdvanced(min(offset, fileSize) - prev) }
+                    if offset > prev { onBytesAdvanced(min(offset, fileSize) - prev, false) }
                 } else {
                     offset = try await headRemoteOffset(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath)
                 }
@@ -998,11 +1388,11 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             } else {
                 offset = expectedNext
             }
-            onBytesAdvanced(Int64(len))
+            onBytesAdvanced(Int64(len), true)
         }
     }
 
-    private func headRemoteOffset(baseURL: URL, token: String, bundleID: String, relPath: String) async throws -> Int64 {
+    private func headRemoteState(baseURL: URL, token: String, bundleID: String, relPath: String) async throws -> (offset: Int64, ranges: [ByteRange]) {
         let url = fileEndpointURL(baseURL: baseURL, bundleID: bundleID, relPath: relPath)
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
@@ -1013,12 +1403,18 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             throw UploadError.invalidResponse("non-HTTP HEAD response")
         }
         if http.statusCode == 401 || http.statusCode == 403 { throw UploadError.unauthorized }
-        if http.statusCode == 404 { return 0 }
+        if http.statusCode == 404 { return (0, []) }
         guard (200...299).contains(http.statusCode) else {
             throw UploadError.httpStatus(http.statusCode, "HEAD \(relPath)")
         }
         let val = http.value(forHTTPHeaderField: "Upload-Offset") ?? "0"
-        return max(0, Int64(val) ?? 0)
+        let offset = max(0, Int64(val) ?? 0)
+        let ranges = Self.parseRangesHeader(http.value(forHTTPHeaderField: "Upload-Ranges"))
+        return (offset, ranges)
+    }
+
+    private func headRemoteOffset(baseURL: URL, token: String, bundleID: String, relPath: String) async throws -> Int64 {
+        try await headRemoteState(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath).offset
     }
 
     private func deleteRemoteFile(baseURL: URL, token: String, bundleID: String, relPath: String) async throws {
@@ -1082,7 +1478,50 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         onBundleDeleted?(bundleURL)
     }
 
-    // MARK: - Background URLSession Execution
+    // MARK: - Foreground & Background URLSession Execution
+
+    /// Uses zero-copy in-memory foreground upload when the app is active (full Wi-Fi speed, no disk
+    /// staging copies, no `nsurlsessiond` throttling) and hands off to `URLSession.background` when
+    /// backgrounded or locked so in-flight transfers survive suspension.
+    private func performSmartSliceUpload(
+        request: URLRequest,
+        sourceURL: URL,
+        offset: Int64,
+        length: Int,
+        bundleID: String,
+        sendDirectWholeFile: Bool
+    ) async throws -> (Int, [String: String], Data) {
+        if isForeground && length <= 24 * 1024 * 1024 {
+            do {
+                let sliceData = try readSliceData(from: sourceURL, offset: offset, length: length)
+                return try await performForegroundUpload(request: request, data: sliceData)
+            } catch {
+                // If the user locked the screen mid-request, seamlessly fall back to background session.
+                if isForeground {
+                    throw error
+                }
+            }
+        }
+        let uploadURL: URL
+        if sendDirectWholeFile {
+            uploadURL = sourceURL
+        } else {
+            uploadURL = try extractChunkFile(from: sourceURL, offset: offset, length: length, subdir: bundleID)
+        }
+        return try await performBackgroundUpload(request: request, fileURL: uploadURL, deleteFileAfter: !sendDirectWholeFile)
+    }
+
+    private func performForegroundUpload(request: URLRequest, data: Data) async throws -> (Int, [String: String], Data) {
+        let (respData, resp) = try await foregroundSession.upload(for: request, from: data)
+        guard let http = resp as? HTTPURLResponse else {
+            throw UploadError.invalidResponse("missing HTTP response")
+        }
+        var headers: [String: String] = [:]
+        for (k, v) in http.allHeaderFields {
+            headers[String(describing: k).lowercased()] = String(describing: v)
+        }
+        return (http.statusCode, headers, respData)
+    }
 
     private func performBackgroundUpload(request: URLRequest, fileURL: URL, deleteFileAfter: Bool = true) async throws -> (Int, [String: String], Data) {
         try await withCheckedThrowingContinuation { cont in
@@ -1100,7 +1539,8 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         bundleID: String,
         relPath: String,
         offset: Int64,
-        length: Int
+        length: Int,
+        rangeMode: Bool = false
     ) -> URLRequest {
         let url = fileEndpointURL(baseURL: baseURL, bundleID: bundleID, relPath: relPath)
         var req = URLRequest(url: url)
@@ -1108,6 +1548,9 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         req.setValue("\(offset)", forHTTPHeaderField: "Upload-Offset")
         req.setValue("application/offset+octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("\(length)", forHTTPHeaderField: "Content-Length")
+        if rangeMode {
+            req.setValue("range", forHTTPHeaderField: "X-Upload-Mode")
+        }
         applyAuth(&req, token: token)
         return req
     }
@@ -1129,11 +1572,15 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
     // MARK: - Chunk Staging Helpers
 
-    private func extractChunkFile(from sourceURL: URL, offset: Int64, length: Int, subdir: String) throws -> URL {
+    private func readSliceData(from sourceURL: URL, offset: Int64, length: Int) throws -> Data {
         let handle = try FileHandle(forReadingFrom: sourceURL)
         defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(offset))
-        let data = try handle.read(upToCount: length) ?? Data()
+        return try handle.read(upToCount: length) ?? Data()
+    }
+
+    private func extractChunkFile(from sourceURL: URL, offset: Int64, length: Int, subdir: String) throws -> URL {
+        let data = try readSliceData(from: sourceURL, offset: offset, length: length)
         return try writeStagingFile(data: data, subdir: subdir)
     }
 

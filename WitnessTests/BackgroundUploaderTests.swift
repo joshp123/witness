@@ -24,6 +24,9 @@ private final class MockUploadServer: @unchecked Sendable {
         var patchCount: Int = 0
         var conflictInjected: Bool = false
         var injectOne409OnRelPath: String?
+        var supportsRanges: Bool = false
+        var rangeWrites: Int = 0
+        var fileRanges: [String: [(Int, Int)]] = [:]
     }
 
     let state: OSAllocatedUnfairLock<State>
@@ -131,7 +134,8 @@ private final class MockUploadServer: @unchecked Sendable {
 
         let path = rawPath.removingPercentEncoding ?? rawPath
         if method == "GET" && path == "/v1/health" {
-            let json = Data("{\"ok\":true,\"version\":1,\"free_bytes\":123456789}".utf8)
+            let sr = state.withLock { $0.supportsRanges }
+            let json = Data("{\"ok\":true,\"version\":\(sr ? 2 : 1),\"free_bytes\":123456789,\"supports_ranges\":\(sr ? "true" : "false")}".utf8)
             return httpResponse(status: 200, reason: "OK", headers: ["Content-Type": "application/json"], body: json)
         }
 
@@ -166,19 +170,44 @@ private final class MockUploadServer: @unchecked Sendable {
 
         switch method {
         case "HEAD":
-            let existing = state.withLock { $0.files[key] }
+            let (existing, ranges) = state.withLock { ($0.files[key], $0.fileRanges[key] ?? []) }
             guard let existing else {
                 return httpResponse(status: 404, reason: "Not Found")
             }
-            return httpResponse(status: 200, reason: "OK", headers: ["Upload-Offset": "\(existing.count)", "Cache-Control": "no-store"])
+            var hdrs = ["Upload-Offset": "\(existing.count)", "Cache-Control": "no-store"]
+            if !ranges.isEmpty {
+                hdrs["Upload-Ranges"] = ranges.map { "\($0.0)-\($0.1)" }.joined(separator: ",")
+            }
+            return httpResponse(status: 200, reason: "OK", headers: hdrs)
 
         case "DELETE":
-            state.withLock { _ = $0.files.removeValue(forKey: key) }
+            state.withLock {
+                _ = $0.files.removeValue(forKey: key)
+                _ = $0.fileRanges.removeValue(forKey: key)
+            }
             return httpResponse(status: 204, reason: "No Content")
 
         case "PATCH":
             guard let offStr = headers["upload-offset"], let off = Int(offStr) else {
                 return httpResponse(status: 400, reason: "Bad Request")
+            }
+            if headers["x-upload-mode"]?.lowercased() == "range" {
+                let endOff = state.withLock { s -> Int in
+                    var cur = s.files[key] ?? Data()
+                    let needed = off + body.count
+                    if cur.count < needed {
+                        cur.append(Data(count: needed - cur.count))
+                    }
+                    cur.replaceSubrange(off..<needed, with: body)
+                    s.files[key] = cur
+                    var rs = s.fileRanges[key] ?? []
+                    rs.append((off, needed))
+                    s.fileRanges[key] = rs
+                    s.rangeWrites += 1
+                    s.patchCount += 1
+                    return cur.count
+                }
+                return httpResponse(status: 204, reason: "No Content", headers: ["Upload-Offset": "\(endOff)"])
             }
             let result: (Int, Int) = state.withLock { s in
                 let cur = s.files[key] ?? Data()
@@ -462,5 +491,66 @@ struct BackgroundUploaderTests {
         )
         let resolved = uploader.resolveLocalBundleURL(for: staleEntry)
         #expect(resolved?.standardizedFileURL.path == actualBundle.standardizedFileURL.path)
+    }
+
+    @Test("LAN-first routing falls back to remote and parallel range uploads verify cleanly")
+    func lanFirstFallbackAndParallelRangeUpload() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "witness-range-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let server = MockUploadServer(token: "tok-range-1")
+        server.state.withLock { $0.supportsRanges = true }
+        let port = try await server.start()
+        defer { server.stop() }
+        let remoteURL = "http://127.0.0.1:\(port)"
+
+        let suiteName = "witness.test.range.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tokenBox = OSAllocatedUnfairLock(initialState: "")
+        let uploader = BackgroundUploader(
+            defaults: defaults,
+            queueDirectory: root.appending(path: "q"),
+            stagingDirectory: root.appending(path: "stage"),
+            sessionIdentifier: "test.range.\(UUID().uuidString)",
+            useBackgroundSession: false,
+            chunkBytes: 256 * 1024,
+            tokenLoader: { tokenBox.withLock { $0 } },
+            tokenSaver: { tok in tokenBox.withLock { $0 = tok } }
+        )
+
+        // Unreachable local URL must cleanly fall back to reachable remote URL.
+        let cfg = ServerUploadConfig(
+            serverURL: remoteURL,
+            localServerURL: "http://127.0.0.1:1",
+            autoUpload: true,
+            deleteAfterVerify: false,
+            autoSendLogsOnError: true,
+            allowCellular: false
+        )
+        let res = await uploader.resolveEndpoint(config: cfg, token: "tok-range-1", localTimeout: 0.5, remoteTimeout: 5.0)
+        guard case .success(let resolved) = res else {
+            Issue.record("Expected remote fallback to succeed")
+            return
+        }
+        #expect(resolved.routeLabel == "Remote")
+        #expect(resolved.supportsRanges == true)
+
+        // Verify range math helper handles disjoint completed spans.
+        let parsed = BackgroundUploader.parseRangesHeader("0-16384, 32768-49152")
+        let gaps = BackgroundUploader.missingRanges(fileSize: 65_536, completed: parsed, chunkBytes: 16_384)
+        #expect(gaps.count == 2)
+        #expect(gaps[0].offset == 16_384 && gaps[0].length == 16_384)
+        #expect(gaps[1].offset == 49_152 && gaps[1].length == 16_384)
+
+        // Upload a >2 MiB payload via parallel range writes and verify SHA-256 on server.
+        let bundle = try await makeBundle(root: root, name: "2026-12-29 23.00.00.witness", payloadBytes: 2_200_000)
+        let bundleID = BackgroundUploader.resolveBundleID(at: bundle)
+        let entry = BackgroundUploader.QueueEntry(bundlePath: bundle.path, bundleID: bundleID, bundleName: bundle.lastPathComponent, enqueuedAt: Date())
+        try await uploader.uploadSingleBundle(entry: entry, config: cfg, token: "tok-range-1")
+        #expect(server.state.withLock { $0.verifiedBundles.contains(bundleID) })
+        #expect(server.state.withLock { $0.rangeWrites >= 4 })
     }
 }

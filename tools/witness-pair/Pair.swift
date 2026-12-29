@@ -10,6 +10,7 @@ import Security
 /// Info.plist key, then pipe JSON to stdin or pass `forget`.
 struct ServerUploadCloudPairing: Codable, Equatable {
     var serverURL: String
+    var localServerURL: String?
     var token: String
     var autoUpload: Bool
     var deleteAfterVerify: Bool

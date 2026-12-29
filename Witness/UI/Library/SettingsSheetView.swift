@@ -577,6 +577,7 @@ private struct ServerUploadSettingsSection: View {
     let store: WitnessStore
 
     @State private var serverURL: String = ""
+    @State private var localServerURL: String = ""
     @State private var bearerToken: String = ""
     @State private var autoUpload: Bool = false
     @State private var deleteAfterVerify: Bool = false
@@ -589,7 +590,15 @@ private struct ServerUploadSettingsSection: View {
     var body: some View {
         let snap = store.serverUpload
         Section {
-            TextField("Server URL (http://...)", text: $serverURL)
+            TextField("Local LAN URL (optional, https://...)", text: $localServerURL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit(persist)
+                .onChange(of: localServerURL) { _, _ in persist() }
+                .accessibilityIdentifier("settings.server_upload.local_url")
+
+            TextField("Remote / Fallback URL (https://...)", text: $serverURL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -620,7 +629,7 @@ private struct ServerUploadSettingsSection: View {
                 }
                 .contentShape(Rectangle())
             }
-            .disabled(isTesting || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isTesting || (serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && localServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             .accessibilityIdentifier("settings.server_upload.test")
 
             Toggle("Auto-Upload Takes", isOn: $autoUpload)
@@ -640,11 +649,23 @@ private struct ServerUploadSettingsSection: View {
 
             if snap.isConfigured {
                 if snap.isUploading, let name = snap.activeBundleName {
-                    LabeledContent("Uploading") {
-                        Text("\(name) (\(Int((snap.progress * 100).rounded()))%)")
-                            .font(.footnote)
-                            .monospacedDigit()
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Uploading")
+                            Spacer()
+                            Text(uploadSummaryText(snap: snap, name: name))
+                                .font(.footnote)
+                                .monospacedDigit()
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
+                        if let detail = uploadTelemetryText(snap: snap) {
+                            Text(detail)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
                     }
                 } else if let err = snap.lastError, !err.isEmpty {
                     LabeledContent("Status") {
@@ -696,6 +717,7 @@ private struct ServerUploadSettingsSection: View {
         didLoad = false
         if let cfg = store.backend?.serverUploadConfig() {
             serverURL = cfg.serverURL
+            localServerURL = cfg.localServerURL
             autoUpload = cfg.autoUpload
             deleteAfterVerify = cfg.deleteAfterVerify
             autoSendLogs = cfg.autoSendLogsOnError
@@ -707,11 +729,40 @@ private struct ServerUploadSettingsSection: View {
     private func currentConfig() -> ServerUploadConfig {
         ServerUploadConfig(
             serverURL: serverURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            localServerURL: localServerURL.trimmingCharacters(in: .whitespacesAndNewlines),
             autoUpload: autoUpload,
             deleteAfterVerify: deleteAfterVerify,
             autoSendLogsOnError: autoSendLogs,
             allowCellular: false
         )
+    }
+
+    private func uploadSummaryText(snap: ServerUploadSnapshot, name: String) -> String {
+        let pct = Int((snap.progress * 100).rounded())
+        if let route = snap.activeRoute, !route.isEmpty {
+            return "\(pct)% · \(route)"
+        }
+        return "\(name) (\(pct)%)"
+    }
+
+    private func uploadTelemetryText(snap: ServerUploadSnapshot) -> String? {
+        var parts: [String] = []
+        if let name = snap.activeBundleName, !name.isEmpty {
+            parts.append(name)
+        }
+        if snap.bytesPerSecond > 1024 {
+            let mbps = snap.bytesPerSecond / (1024 * 1024)
+            parts.append(String(format: "%.1f MB/s", mbps))
+        }
+        if let eta = snap.etaSeconds, eta.isFinite, eta >= 1 {
+            let secs = Int(eta.rounded())
+            if secs >= 60 {
+                parts.append("\(secs / 60)m \(secs % 60)s left")
+            } else {
+                parts.append("\(secs)s left")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func persist() {
@@ -730,11 +781,11 @@ private struct ServerUploadSettingsSection: View {
             guard let res = await store.backend?.testServerUploadConnection(config: cfg, token: tok) else { return }
             switch res {
             case .success(let freeBytes):
-                if let freeBytes, freeBytes > 0 {
-                    testResult = "OK · \(Formatters.bytes(freeBytes)) free"
-                } else {
-                    testResult = "OK"
-                }
+                let route = store.serverUpload.activeRoute
+                var parts = ["OK"]
+                if let route, !route.isEmpty { parts.append(route) }
+                if let freeBytes, freeBytes > 0 { parts.append("\(Formatters.bytes(freeBytes)) free") }
+                testResult = parts.joined(separator: " · ")
                 WT.hapticNotify(.success)
             case .failure(let err):
                 testResult = err.localizedDescription
