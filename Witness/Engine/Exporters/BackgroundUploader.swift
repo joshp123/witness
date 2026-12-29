@@ -326,8 +326,27 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
     private struct InFlightTask {
         let tempFileURL: URL?
+        let onBytesSent: (@Sendable (Int64) -> Void)?
         let continuation: CheckedContinuation<(Int, [String: String], Data), Error>
         var responseData: Data = Data()
+    }
+
+    private final class ForegroundProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let onBytesSent: @Sendable (Int64) -> Void
+        init(onBytesSent: @escaping @Sendable (Int64) -> Void) {
+            self.onBytesSent = onBytesSent
+        }
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didSendBodyData bytesSent: Int64,
+            totalBytesSent: Int64,
+            totalBytesExpectedToSend: Int64
+        ) {
+            if bytesSent > 0 {
+                onBytesSent(bytesSent)
+            }
+        }
     }
 
     private struct State {
@@ -1012,25 +1031,41 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         let totalBytes = max(Int64(1), manifestDoc.total_bytes)
         struct ProgressState {
             var uploaded: Int64 = 0
+            var transferStartedAt: Date?
             var samples: [(t: Date, bytes: Int64)] = []
             var lastPublish: Date = .distantPast
         }
         let progressBox = OSAllocatedUnfairLock<ProgressState>(initialState: ProgressState())
+        let markTransferStart: @Sendable () -> Void = {
+            let now = Date()
+            progressBox.withLock { st in
+                if st.transferStartedAt == nil {
+                    st.transferStartedAt = now
+                }
+            }
+        }
         let advanceProgress: @Sendable (Int64, Bool) -> Void = { [weak self] delta, countInSpeed in
             guard delta > 0, let self else { return }
             let now = Date()
             let (nowUploaded, bps, shouldPublish) = progressBox.withLock { st -> (Int64, Double, Bool) in
-                st.uploaded += delta
+                st.uploaded = min(totalBytes, st.uploaded + delta)
                 if countInSpeed {
+                    if st.transferStartedAt == nil {
+                        st.transferStartedAt = now
+                    }
                     st.samples.append((now, delta))
                 }
-                let cutoff = now.addingTimeInterval(-6.0)
+                let windowSec: TimeInterval = 10.0
+                let cutoff = now.addingTimeInterval(-windowSec)
                 st.samples.removeAll { $0.t < cutoff }
                 var rate = 0.0
-                if let oldest = st.samples.first {
-                    let window = max(0.5, now.timeIntervalSince(oldest.t))
-                    let sum = st.samples.reduce(Int64(0)) { $0 + $1.bytes }
-                    rate = Double(sum) / window
+                if let started = st.transferStartedAt {
+                    let elapsed = now.timeIntervalSince(started)
+                    if elapsed >= 1.5 && !st.samples.isEmpty {
+                        let effectiveWindow = min(windowSec, elapsed)
+                        let sum = st.samples.reduce(Int64(0)) { $0 + $1.bytes }
+                        rate = Double(sum) / effectiveWindow
+                    }
                 }
                 let publish = now.timeIntervalSince(st.lastPublish) >= 0.35 || st.uploaded >= totalBytes
                 if publish { st.lastPublish = now }
@@ -1054,6 +1089,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         let orderedEntries = manifestDoc.files
         for attempt in 0..<3 {
             progressBox.withLock { $0 = ProgressState() }
+            markTransferStart()
 
             var smallFiles: [(relPath: String, url: URL, size: Int64)] = []
             var largeFiles: [(relPath: String, url: URL, size: Int64)] = []
@@ -1288,7 +1324,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         token: String,
         bundleID: String,
         spec: ChunkTaskSpec,
-        onBytesAdvanced: @Sendable (Int64, Bool) -> Void
+        onBytesAdvanced: @Sendable @escaping (Int64, Bool) -> Void
     ) async throws {
         let req = makePatchRequest(
             baseURL: baseURL,
@@ -1299,19 +1335,37 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             length: spec.length,
             rangeMode: true
         )
+        let reportedBox = OSAllocatedUnfairLock<Int64>(initialState: 0)
+        let expectedLen = Int64(spec.length)
+        let onLiveSent: @Sendable (Int64) -> Void = { delta in
+            let credited = reportedBox.withLock { sent -> Int64 in
+                let allow = max(Int64(0), min(delta, expectedLen - sent))
+                sent += allow
+                return allow
+            }
+            if credited > 0 { onBytesAdvanced(credited, true) }
+        }
         let (status, _, body) = try await performSmartSliceUpload(
             request: req,
             sourceURL: spec.fileURL,
             offset: spec.offset,
             length: spec.length,
             bundleID: bundleID,
-            sendDirectWholeFile: false
+            sendDirectWholeFile: false,
+            onBytesSent: onLiveSent
         )
         if status == 401 || status == 403 { throw UploadError.unauthorized }
         guard (200...299).contains(status) else {
             throw UploadError.httpStatus(status, Self.snippet(body))
         }
-        onBytesAdvanced(Int64(spec.length), true)
+        let remaining = reportedBox.withLock { sent -> Int64 in
+            let rem = max(Int64(0), expectedLen - sent)
+            sent = expectedLen
+            return rem
+        }
+        if remaining > 0 {
+            onBytesAdvanced(remaining, true)
+        }
     }
 
     private func uploadFileResumable(
@@ -1321,7 +1375,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         relPath: String,
         fileURL: URL,
         fileSize: Int64,
-        onBytesAdvanced: @Sendable (Int64, Bool) -> Void
+        onBytesAdvanced: @Sendable @escaping (Int64, Bool) -> Void
     ) async throws {
         var offset = try await headRemoteOffset(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath)
         if offset > fileSize {
@@ -1353,13 +1407,24 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             let len = Int(min(Int64(chunkBytes), remaining))
             let sendDirect = (offset == 0 && Int64(len) == fileSize)
             let req = makePatchRequest(baseURL: baseURL, token: token, bundleID: bundleID, relPath: relPath, offset: offset, length: len)
+            let reportedBox = OSAllocatedUnfairLock<Int64>(initialState: 0)
+            let expectedLen = Int64(len)
+            let onLiveSent: @Sendable (Int64) -> Void = { delta in
+                let credited = reportedBox.withLock { sent -> Int64 in
+                    let allow = max(Int64(0), min(delta, expectedLen - sent))
+                    sent += allow
+                    return allow
+                }
+                if credited > 0 { onBytesAdvanced(credited, true) }
+            }
             let (status, headers, body) = try await performSmartSliceUpload(
                 request: req,
                 sourceURL: fileURL,
                 offset: offset,
                 length: len,
                 bundleID: bundleID,
-                sendDirectWholeFile: sendDirect
+                sendDirectWholeFile: sendDirect,
+                onBytesSent: onLiveSent
             )
 
             if status == 401 || status == 403 {
@@ -1388,7 +1453,14 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             } else {
                 offset = expectedNext
             }
-            onBytesAdvanced(Int64(len), true)
+            let remaining = reportedBox.withLock { sent -> Int64 in
+                let rem = max(Int64(0), expectedLen - sent)
+                sent = expectedLen
+                return rem
+            }
+            if remaining > 0 {
+                onBytesAdvanced(remaining, true)
+            }
         }
     }
 
@@ -1489,12 +1561,13 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         offset: Int64,
         length: Int,
         bundleID: String,
-        sendDirectWholeFile: Bool
+        sendDirectWholeFile: Bool,
+        onBytesSent: (@Sendable (Int64) -> Void)? = nil
     ) async throws -> (Int, [String: String], Data) {
         if isForeground && length <= 24 * 1024 * 1024 {
             do {
                 let sliceData = try readSliceData(from: sourceURL, offset: offset, length: length)
-                return try await performForegroundUpload(request: request, data: sliceData)
+                return try await performForegroundUpload(request: request, data: sliceData, onBytesSent: onBytesSent)
             } catch {
                 // If the user locked the screen mid-request, seamlessly fall back to background session.
                 if isForeground {
@@ -1508,11 +1581,16 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         } else {
             uploadURL = try extractChunkFile(from: sourceURL, offset: offset, length: length, subdir: bundleID)
         }
-        return try await performBackgroundUpload(request: request, fileURL: uploadURL, deleteFileAfter: !sendDirectWholeFile)
+        return try await performBackgroundUpload(request: request, fileURL: uploadURL, deleteFileAfter: !sendDirectWholeFile, onBytesSent: onBytesSent)
     }
 
-    private func performForegroundUpload(request: URLRequest, data: Data) async throws -> (Int, [String: String], Data) {
-        let (respData, resp) = try await foregroundSession.upload(for: request, from: data)
+    private func performForegroundUpload(
+        request: URLRequest,
+        data: Data,
+        onBytesSent: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> (Int, [String: String], Data) {
+        let delegate: ForegroundProgressDelegate? = onBytesSent.map { ForegroundProgressDelegate(onBytesSent: $0) }
+        let (respData, resp) = try await foregroundSession.upload(for: request, from: data, delegate: delegate)
         guard let http = resp as? HTTPURLResponse else {
             throw UploadError.invalidResponse("missing HTTP response")
         }
@@ -1523,11 +1601,16 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         return (http.statusCode, headers, respData)
     }
 
-    private func performBackgroundUpload(request: URLRequest, fileURL: URL, deleteFileAfter: Bool = true) async throws -> (Int, [String: String], Data) {
+    private func performBackgroundUpload(
+        request: URLRequest,
+        fileURL: URL,
+        deleteFileAfter: Bool = true,
+        onBytesSent: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> (Int, [String: String], Data) {
         try await withCheckedThrowingContinuation { cont in
             let task = uploadSession.uploadTask(with: request, fromFile: fileURL)
             lock.withLock { s in
-                s.inFlight[task.taskIdentifier] = InFlightTask(tempFileURL: deleteFileAfter ? fileURL : nil, continuation: cont)
+                s.inFlight[task.taskIdentifier] = InFlightTask(tempFileURL: deleteFileAfter ? fileURL : nil, onBytesSent: onBytesSent, continuation: cont)
             }
             task.resume()
         }
@@ -1667,6 +1750,18 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 // MARK: - URLSessionDataDelegate & URLSessionDelegate
 
 extension BackgroundUploader: URLSessionDataDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        guard bytesSent > 0 else { return }
+        let cb = lock.withLock { $0.inFlight[task.taskIdentifier]?.onBytesSent }
+        cb?(bytesSent)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.withLock { s in
             s.inFlight[dataTask.taskIdentifier]?.responseData.append(data)
