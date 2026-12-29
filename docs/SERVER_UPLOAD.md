@@ -118,3 +118,10 @@ X-Witness-Device: iPhone18,1/iOS-27.3.0
 ```
 
 Stores a bounded snapshot (up to 4 MiB) of `Documents/log.txt` and returns `204 No Content`.
+
+## Optional iCloud Keychain Pairing from macOS
+
+To avoid typing a server URL and bearer token on the iPhone, Witness can sync its Server Upload configuration through a shared synchronisable iCloud Keychain item (`WitnessUploadKeychainGroup` = `$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER).server-upload`, account `server-upload-config`).
+
+`tools/witness-pair/Pair.swift` is a minimal macOS helper that writes or removes that iCloud Keychain item when built as a signed macOS app bundle with the same `keychain-access-groups` entitlement on the same Apple Account. Witness reads it automatically on launch and foreground, and falls back gracefully to local settings when the entitlement is absent.
+

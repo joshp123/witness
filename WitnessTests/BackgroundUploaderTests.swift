@@ -361,4 +361,68 @@ struct BackgroundUploaderTests {
         }
         #expect(server.state.withLock { $0.logs.count == 1 && $0.logReasons.contains("session_error") })
     }
+
+    @Test("iCloud Keychain pairing syncs into local config without clobbering local edits")
+    func cloudKeychainPairingSync() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "witness-cloud-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "witness.test.cloud.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tokenBox = OSAllocatedUnfairLock(initialState: "")
+        let cloudBox = OSAllocatedUnfairLock<ServerUploadCloudPairing?>(initialState: ServerUploadCloudPairing(
+            serverURL: "http://127.0.0.1:8792",
+            token: "cloud-token-1",
+            autoUpload: true,
+            deleteAfterVerify: false,
+            autoSendLogsOnError: true,
+            allowCellular: false,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        ))
+
+        let uploader = BackgroundUploader(
+            defaults: defaults,
+            queueDirectory: root.appending(path: "q"),
+            stagingDirectory: root.appending(path: "stage"),
+            sessionIdentifier: "test.cloud.\(UUID().uuidString)",
+            useBackgroundSession: false,
+            tokenLoader: { tokenBox.withLock { $0 } },
+            tokenSaver: { tok in tokenBox.withLock { $0 = tok } },
+            cloudLoader: { cloudBox.withLock { $0 } },
+            cloudSaver: { item in cloudBox.withLock { $0 = item } }
+        )
+
+        #expect(uploader.config.serverURL == "http://127.0.0.1:8792")
+        #expect(uploader.config.autoUpload == true)
+        #expect(uploader.config.deleteAfterVerify == false)
+        #expect(uploader.token == "cloud-token-1")
+        #expect(uploader.snapshot.isSyncedFromCloudKeychain == true)
+
+        // Updating locally propagates to cloud and does not fight subsequent syncs.
+        var edited = uploader.config
+        edited.deleteAfterVerify = true
+        uploader.updateConfig(edited, token: nil)
+        #expect(cloudBox.withLock { $0?.deleteAfterVerify } == true)
+        #expect(uploader.syncFromCloudKeychain() == false)
+
+        // A remote update pushed from a Mac is picked up on the next sync.
+        cloudBox.withLock {
+            $0 = ServerUploadCloudPairing(
+                serverURL: "http://127.0.0.1:9999",
+                token: "cloud-token-2",
+                autoUpload: true,
+                deleteAfterVerify: false,
+                autoSendLogsOnError: true,
+                allowCellular: false,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_500)
+            )
+        }
+        #expect(uploader.syncFromCloudKeychain() == true)
+        #expect(uploader.config.serverURL == "http://127.0.0.1:9999")
+        #expect(uploader.token == "cloud-token-2")
+        #expect(uploader.config.deleteAfterVerify == false)
+    }
 }

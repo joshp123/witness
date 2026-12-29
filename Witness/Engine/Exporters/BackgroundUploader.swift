@@ -51,6 +51,7 @@ struct ServerUploadConfig: Codable, Equatable, Sendable {
 struct ServerUploadSnapshot: Equatable, Sendable {
     var isConfigured: Bool = false
     var isUploading: Bool = false
+    var isSyncedFromCloudKeychain: Bool = false
     var activeBundleName: String?
     var pendingCount: Int = 0
     var completedCount: Int = 0
@@ -58,6 +59,99 @@ struct ServerUploadSnapshot: Equatable, Sendable {
     var lastStatus: String?
     var lastError: String?
     var lastLogUploadAt: Date?
+}
+
+/// Synchronisable iCloud Keychain payload shared between macOS pairing tools and signed iOS builds.
+struct ServerUploadCloudPairing: Codable, Equatable, Sendable {
+    var serverURL: String
+    var token: String
+    var autoUpload: Bool
+    var deleteAfterVerify: Bool
+    var autoSendLogsOnError: Bool
+    var allowCellular: Bool
+    var updatedAt: Date?
+
+    func asConfig() -> ServerUploadConfig {
+        ServerUploadConfig(
+            serverURL: serverURL,
+            autoUpload: autoUpload,
+            deleteAfterVerify: deleteAfterVerify,
+            autoSendLogsOnError: autoSendLogsOnError,
+            allowCellular: allowCellular
+        )
+    }
+}
+
+enum ServerUploadCloudKeychain {
+    static let infoPlistGroupKey = "WitnessUploadKeychainGroup"
+    static let account = "server-upload-config"
+
+    static func defaultAccessGroup(bundle: Bundle = .main) -> String? {
+        guard let raw = bundle.object(forInfoDictionaryKey: infoPlistGroupKey) as? String,
+              !raw.isEmpty, !raw.contains("$(") else {
+            return nil
+        }
+        return raw
+    }
+
+    private static func baseQuery(group: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccessGroup as String: group,
+            kSecAttrService as String: group,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrSynchronizable as String: true,
+        ]
+    }
+
+    static func read(group: String? = defaultAccessGroup()) -> ServerUploadCloudPairing? {
+        guard let group, !group.isEmpty else { return nil }
+        var query = baseQuery(group: group)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound || status == errSecMissingEntitlement {
+            return nil
+        }
+        guard status == errSecSuccess, let data = item as? Data else {
+            AppLogger.warn("upload", "iCloud Keychain read failed (OSStatus \(status))")
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(ServerUploadCloudPairing.self, from: data)
+    }
+
+    @discardableResult
+    static func write(_ pairing: ServerUploadCloudPairing, group: String? = defaultAccessGroup()) -> Bool {
+        guard let group, !group.isEmpty else { return false }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(pairing) else { return false }
+        let query = baseQuery(group: group)
+        var add = query
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        add[kSecValueData as String] = data
+        var status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        }
+        if status == errSecMissingEntitlement {
+            return false
+        }
+        if status != errSecSuccess {
+            AppLogger.warn("upload", "iCloud Keychain write failed (OSStatus \(status))")
+            return false
+        }
+        return true
+    }
+
+    static func delete(group: String? = defaultAccessGroup()) {
+        guard let group, !group.isEmpty else { return }
+        _ = SecItemDelete(baseQuery(group: group) as CFDictionary)
+    }
 }
 
 // MARK: - Keychain Token Storage
@@ -187,9 +281,13 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
     private let sessionIdentifier: String
     private let tokenLoader: @Sendable () -> String
     private let tokenSaver: @Sendable (String) -> Void
+    private let cloudLoader: @Sendable () -> ServerUploadCloudPairing?
+    private let cloudSaver: @Sendable (ServerUploadCloudPairing?) -> Void
     private let delegateQueue: OperationQueue
     private var uploadSession: URLSession!
     private let controlSession: URLSession
+
+    private static let lastCloudSyncKey = "witness.serverUpload.lastCloudSync.v1"
 
     /// Called when upload snapshot changes (may be invoked on any thread).
     var onSnapshotChange: (@Sendable (ServerUploadSnapshot) -> Void)?
@@ -206,7 +304,9 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         useBackgroundSession: Bool = true,
         chunkBytes: Int = BackgroundUploader.defaultChunkBytes,
         tokenLoader: (@Sendable () -> String)? = nil,
-        tokenSaver: (@Sendable (String) -> Void)? = nil
+        tokenSaver: (@Sendable (String) -> Void)? = nil,
+        cloudLoader: (@Sendable () -> ServerUploadCloudPairing?)? = nil,
+        cloudSaver: (@Sendable (ServerUploadCloudPairing?) -> Void)? = nil
     ) {
         self.defaults = defaults
         self.sessionIdentifier = sessionIdentifier
@@ -214,6 +314,14 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         self.chunkBytes = max(4096, chunkBytes)
         self.tokenLoader = tokenLoader ?? { ServerUploadKeychain.loadToken() }
         self.tokenSaver = tokenSaver ?? { _ = ServerUploadKeychain.saveToken($0) }
+        self.cloudLoader = cloudLoader ?? (useBackgroundSession ? { ServerUploadCloudKeychain.read() } : { nil })
+        self.cloudSaver = cloudSaver ?? (useBackgroundSession ? { pairing in
+            if let pairing {
+                _ = ServerUploadCloudKeychain.write(pairing)
+            } else {
+                ServerUploadCloudKeychain.delete()
+            }
+        } : { _ in })
 
         let appSupport = queueDirectory ?? (
             FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -249,6 +357,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
         super.init()
         self.uploadSession = makeUploadSession(allowCellular: cfg.allowCellular)
+        syncFromCloudKeychain()
     }
 
     private func makeUploadSession(allowCellular: Bool) -> URLSession {
@@ -282,12 +391,12 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         lock.withLock { $0.snapshot }
     }
 
-    func updateConfig(_ newConfig: ServerUploadConfig, token newToken: String? = nil) {
+    func updateConfig(_ newConfig: ServerUploadConfig, token newToken: String? = nil, syncToCloud: Bool = true) {
         newConfig.save(to: defaults)
         if let newToken {
             tokenSaver(newToken)
         }
-        let snap = lock.withLock { s -> ServerUploadSnapshot in
+        let (snap, effectiveToken) = lock.withLock { s -> (ServerUploadSnapshot, String) in
             s.config = newConfig
             if let newToken {
                 s.token = newToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -296,12 +405,88 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             if !newConfig.isConfigured {
                 s.snapshot.lastError = nil
                 s.snapshot.lastStatus = nil
+                s.snapshot.isSyncedFromCloudKeychain = false
             }
-            return s.snapshot
+            return (s.snapshot, s.token)
+        }
+        if syncToCloud {
+            if newConfig.isConfigured {
+                let pairing = ServerUploadCloudPairing(
+                    serverURL: newConfig.serverURL,
+                    token: effectiveToken,
+                    autoUpload: newConfig.autoUpload,
+                    deleteAfterVerify: newConfig.deleteAfterVerify,
+                    autoSendLogsOnError: newConfig.autoSendLogsOnError,
+                    allowCellular: newConfig.allowCellular,
+                    updatedAt: Date()
+                )
+                cloudSaver(pairing)
+                Self.saveLastCloudSync(pairing, to: defaults)
+            } else {
+                cloudSaver(nil)
+                defaults.removeObject(forKey: Self.lastCloudSyncKey)
+            }
         }
         onSnapshotChange?(snap)
         if newConfig.isConfigured && newConfig.autoUpload {
             resumePendingIfConfigured()
+        }
+    }
+
+    /// Reads any paired Server Upload settings from iCloud Keychain and applies them if new or updated.
+    /// Returns `true` if local config was updated from iCloud Keychain.
+    @discardableResult
+    func syncFromCloudKeychain() -> Bool {
+        guard let cloud = cloudLoader() else { return false }
+        let cloudConfig = cloud.asConfig()
+        guard cloudConfig.isConfigured else { return false }
+
+        let lastSynced = Self.loadLastCloudSync(from: defaults)
+        let currentLocal = lock.withLock { ($0.config, $0.token) }
+
+        // Apply if never synced before, if local is unconfigured, or if the cloud item changed since last sync.
+        let cloudChanged = (lastSynced != cloud)
+        guard !currentLocal.0.isConfigured || cloudChanged else {
+            let changedFlag = lock.withLock { s -> Bool in
+                guard !s.snapshot.isSyncedFromCloudKeychain else { return false }
+                s.snapshot.isSyncedFromCloudKeychain = true
+                return true
+            }
+            if changedFlag { publishSnapshot() }
+            return false
+        }
+
+        cloudConfig.save(to: defaults)
+        tokenSaver(cloud.token)
+        Self.saveLastCloudSync(cloud, to: defaults)
+
+        let snap = lock.withLock { s -> ServerUploadSnapshot in
+            s.config = cloudConfig
+            s.token = cloud.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            s.snapshot.isConfigured = true
+            s.snapshot.isSyncedFromCloudKeychain = true
+            if s.snapshot.lastStatus == nil {
+                s.snapshot.lastStatus = "Synced via iCloud Keychain"
+            }
+            return s.snapshot
+        }
+        AppLogger.info("upload", "synced server upload config from iCloud Keychain (autoUpload=\(cloudConfig.autoUpload), deleteAfterVerify=\(cloudConfig.deleteAfterVerify))")
+        onSnapshotChange?(snap)
+        return true
+    }
+
+    private static func loadLastCloudSync(from defaults: UserDefaults) -> ServerUploadCloudPairing? {
+        guard let data = defaults.data(forKey: lastCloudSyncKey) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(ServerUploadCloudPairing.self, from: data)
+    }
+
+    private static func saveLastCloudSync(_ pairing: ServerUploadCloudPairing, to defaults: UserDefaults) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(pairing) {
+            defaults.set(data, forKey: lastCloudSyncKey)
         }
     }
 
@@ -400,6 +585,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
     }
 
     func resumePendingIfConfigured() {
+        syncFromCloudKeychain()
         let shouldStart = lock.withLock { s -> Bool in
             guard s.config.isConfigured, !s.queue.isEmpty, !s.isPumping else { return false }
             return true

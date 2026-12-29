@@ -25,6 +25,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: anomaly.witness
         DEVELOPMENT_TEAM: 5NZ4Q7NXJ4
+        CODE_SIGN_ENTITLEMENTS: Witness/Witness.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: Witness/Soft.h
         TARGETED_DEVICE_FAMILY: "1"
       configs:
@@ -54,6 +55,7 @@ targets:
         NSLocalNetworkUsageDescription: To copy recordings to your computer, and load scripts from it, over your Wi-Fi when you start Send to Mac.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        WitnessUploadKeychainGroup: $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER).server-upload
         NSBonjourServices:
           - _witness._tcp
         UIFileSharingEnabled: true

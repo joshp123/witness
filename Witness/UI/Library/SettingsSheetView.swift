@@ -688,12 +688,12 @@ private struct ServerUploadSettingsSection: View {
                 ? "Uploads takes in the background and deletes the local copy only after the server verifies every file's SHA-256."
                 : "Optionally uploads finished takes in the background to your own server over Wi-Fi or Tailscale.")
         }
-        .onAppear(perform: loadOnce)
+        .onAppear(perform: reloadFromBackend)
+        .onChange(of: store.serverUpload.isSyncedFromCloudKeychain) { _, _ in reloadFromBackend() }
     }
 
-    private func loadOnce() {
-        guard !didLoad else { return }
-        didLoad = true
+    private func reloadFromBackend() {
+        didLoad = false
         if let cfg = store.backend?.serverUploadConfig() {
             serverURL = cfg.serverURL
             autoUpload = cfg.autoUpload
@@ -701,6 +701,7 @@ private struct ServerUploadSettingsSection: View {
             autoSendLogs = cfg.autoSendLogsOnError
         }
         bearerToken = store.backend?.serverUploadToken() ?? ""
+        didLoad = true
     }
 
     private func currentConfig() -> ServerUploadConfig {
