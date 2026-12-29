@@ -431,4 +431,36 @@ struct BackgroundUploaderTests {
         #expect(BackgroundUploader.defaultChunkBytes == 64 * 1024 * 1024)
         #expect(BackgroundUploader.smallFileMaxConcurrency >= 4)
     }
+
+    @Test("Queued bundles survive iOS container UUID changes across reinstalls")
+    func queueSurvivesContainerUUIDChange() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "witness-reloc-\(UUID().uuidString)")
+        let docs = root.appending(path: "new-container/Documents")
+        let bundleName = "2026-12-29 17.53.58.witness"
+        let actualBundle = docs.appending(path: bundleName)
+        try FileManager.default.createDirectory(at: actualBundle, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "witness.test.reloc.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let uploader = BackgroundUploader(
+            defaults: defaults,
+            documentsDirectory: docs,
+            queueDirectory: root.appending(path: "q"),
+            stagingDirectory: root.appending(path: "stage"),
+            sessionIdentifier: "test.reloc.\(UUID().uuidString)",
+            useBackgroundSession: false
+        )
+
+        let staleEntry = BackgroundUploader.QueueEntry(
+            bundlePath: "/var/mobile/Containers/Data/Application/OLD-UUID/Documents/\(bundleName)",
+            bundleID: "test-id",
+            bundleName: bundleName,
+            enqueuedAt: Date()
+        )
+        let resolved = uploader.resolveLocalBundleURL(for: staleEntry)
+        #expect(resolved?.standardizedFileURL.path == actualBundle.standardizedFileURL.path)
+    }
 }

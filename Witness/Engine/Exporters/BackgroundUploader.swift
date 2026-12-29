@@ -276,6 +276,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
     private let lock: OSAllocatedUnfairLock<State>
     private let defaults: UserDefaults
+    private let documentsDirURL: URL?
     private let queueFileURL: URL
     private let stagingDirURL: URL
     private let chunkBytes: Int
@@ -300,6 +301,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
     init(
         defaults: UserDefaults = .standard,
+        documentsDirectory: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
         queueDirectory: URL? = nil,
         stagingDirectory: URL? = nil,
         sessionIdentifier: String = BackgroundUploader.defaultSessionIdentifier,
@@ -311,6 +313,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         cloudSaver: (@Sendable (ServerUploadCloudPairing?) -> Void)? = nil
     ) {
         self.defaults = defaults
+        self.documentsDirURL = documentsDirectory
         self.sessionIdentifier = sessionIdentifier
         self.useBackgroundSession = useBackgroundSession
         self.chunkBytes = max(4096, chunkBytes)
@@ -698,43 +701,72 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
             guard let next else { break }
             publishSnapshot()
 
-            let bundleURL = URL(fileURLWithPath: next.entry.bundlePath)
-            if !FileManager.default.fileExists(atPath: bundleURL.path) {
+            guard let bundleURL = resolveLocalBundleURL(for: next.entry) else {
                 removeEntry(bundlePath: next.entry.bundlePath)
                 continue
             }
+            var resolvedEntry = next.entry
+            if resolvedEntry.bundlePath != bundleURL.path {
+                resolvedEntry.bundlePath = bundleURL.path
+                updateEntryPath(oldPath: next.entry.bundlePath, newPath: bundleURL.path)
+            }
             if isBundleActive?(bundleURL) == true {
                 // Skip active bundle for now; it will be re-enqueued on finalize.
-                removeEntry(bundlePath: next.entry.bundlePath)
+                removeEntry(bundlePath: resolvedEntry.bundlePath)
                 continue
             }
 
             do {
-                try await uploadSingleBundle(entry: next.entry, config: next.cfg, token: next.tok)
+                try await uploadSingleBundle(entry: resolvedEntry, config: next.cfg, token: next.tok)
                 lock.withLock { s in
-                    s.queue.removeAll { $0.bundlePath == next.entry.bundlePath }
+                    s.queue.removeAll { $0.bundlePath == resolvedEntry.bundlePath || $0.bundleID == resolvedEntry.bundleID }
                     Self.saveQueue(s.queue, to: queueFileURL)
                     s.snapshot.completedCount += 1
                     s.snapshot.pendingCount = s.queue.count
                     s.snapshot.progress = 1.0
                     s.snapshot.lastError = nil
-                    s.snapshot.lastStatus = "Verified \(next.entry.bundleName)"
+                    s.snapshot.lastStatus = "Verified \(resolvedEntry.bundleName)"
                 }
                 publishSnapshot()
             } catch {
-                AppLogger.error("upload", "bundle \(next.entry.bundleName) upload failed: \(error.localizedDescription)")
+                AppLogger.error("upload", "bundle \(resolvedEntry.bundleName) upload failed: \(error.localizedDescription)")
                 let shouldBreak = lock.withLock { s -> Bool in
-                    if let idx = s.queue.firstIndex(where: { $0.bundlePath == next.entry.bundlePath }) {
+                    if let idx = s.queue.firstIndex(where: { $0.bundlePath == resolvedEntry.bundlePath }) {
                         s.queue[idx].attempts += 1
                         Self.saveQueue(s.queue, to: queueFileURL)
                     }
                     s.snapshot.lastError = error.localizedDescription
-                    s.snapshot.lastStatus = "Retrying \(next.entry.bundleName)"
+                    s.snapshot.lastStatus = "Retrying \(resolvedEntry.bundleName)"
                     return true
                 }
                 publishSnapshot()
                 if shouldBreak { break }
             }
+        }
+    }
+
+    /// Resolves a queued bundle path cleanly even if an iOS app reinstall changed the sandbox container UUID.
+    func resolveLocalBundleURL(for entry: QueueEntry) -> URL? {
+        let direct = URL(fileURLWithPath: entry.bundlePath)
+        if FileManager.default.fileExists(atPath: direct.path) {
+            return direct
+        }
+        if let docs = documentsDirURL, !entry.bundleName.isEmpty {
+            let relocated = docs.appending(path: entry.bundleName)
+            if FileManager.default.fileExists(atPath: relocated.path) {
+                AppLogger.info("upload", "relocated queued bundle \(entry.bundleName) across app container change")
+                return relocated
+            }
+        }
+        return nil
+    }
+
+    private func updateEntryPath(oldPath: String, newPath: String) {
+        lock.withLock { s in
+            for idx in s.queue.indices where s.queue[idx].bundlePath == oldPath {
+                s.queue[idx].bundlePath = newPath
+            }
+            Self.saveQueue(s.queue, to: queueFileURL)
         }
     }
 
