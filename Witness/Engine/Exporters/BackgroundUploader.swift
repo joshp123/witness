@@ -705,10 +705,14 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
                 removeEntry(bundlePath: next.entry.bundlePath)
                 continue
             }
-            var resolvedEntry = next.entry
-            if resolvedEntry.bundlePath != bundleURL.path {
-                resolvedEntry.bundlePath = bundleURL.path
+            let resolvedEntry: QueueEntry
+            if next.entry.bundlePath != bundleURL.path {
+                var relocated = next.entry
+                relocated.bundlePath = bundleURL.path
                 updateEntryPath(oldPath: next.entry.bundlePath, newPath: bundleURL.path)
+                resolvedEntry = relocated
+            } else {
+                resolvedEntry = next.entry
             }
             if isBundleActive?(bundleURL) == true {
                 // Skip active bundle for now; it will be re-enqueued on finalize.
