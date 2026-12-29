@@ -301,7 +301,7 @@ actor SessionCoordinator {
     private var stageToken: UInt64 = 0
     private var activeStage: (label: String, isTeardown: Bool, stalled: Bool)?
     private let slowWarningSeconds: Double
-    private let watchdogTimeoutSeconds: Double
+    let watchdogTimeoutSeconds: Double
     private var waiters: [UInt64: [Waiter]] = [:]
     typealias StateChange = @Sendable (SessionOwner, Bool, SessionProblem?, UInt64) -> Void
     private var onStateChange: StateChange?

@@ -427,6 +427,8 @@ private struct AdvancedSettingsView: View {
                 if !requirePIN { Text("Anyone on the same Wi-Fi can copy your recordings.") }
             }
 
+            ServerUploadSettingsSection(store: store)
+
             Section {
                 Toggle("Use Internet Time", isOn: store.preference(\.files.ntpSync))
                     .witnessSwitch()
@@ -567,6 +569,195 @@ private struct AdvancedSettingsView: View {
         }
     }
     #endif
+}
+
+// MARK: - Server Upload
+
+private struct ServerUploadSettingsSection: View {
+    let store: WitnessStore
+
+    @State private var serverURL: String = ""
+    @State private var bearerToken: String = ""
+    @State private var autoUpload: Bool = false
+    @State private var deleteAfterVerify: Bool = false
+    @State private var autoSendLogs: Bool = true
+    @State private var didLoad = false
+    @State private var isTesting = false
+    @State private var isSendingLog = false
+    @State private var testResult: String?
+
+    var body: some View {
+        let snap = store.serverUpload
+        Section {
+            TextField("Server URL (http://...)", text: $serverURL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit(persist)
+                .onChange(of: serverURL) { _, _ in persist() }
+                .accessibilityIdentifier("settings.server_upload.url")
+
+            SecureField("Bearer Token", text: $bearerToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit(persist)
+                .onChange(of: bearerToken) { _, _ in persist() }
+                .accessibilityIdentifier("settings.server_upload.token")
+
+            Button(action: runConnectionTest) {
+                HStack {
+                    Text("Test Connection")
+                        .foregroundStyle(Color.primary)
+                    Spacer()
+                    if isTesting {
+                        ProgressView()
+                    } else if let testResult {
+                        Text(testResult)
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .disabled(isTesting || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityIdentifier("settings.server_upload.test")
+
+            Toggle("Auto-Upload Takes", isOn: $autoUpload)
+                .witnessSwitch()
+                .onChange(of: autoUpload) { _, _ in persist() }
+                .accessibilityIdentifier("settings.server_upload.auto")
+
+            Toggle("Delete Local After Verified", isOn: $deleteAfterVerify)
+                .witnessSwitch()
+                .onChange(of: deleteAfterVerify) { _, _ in persist() }
+                .accessibilityIdentifier("settings.server_upload.delete")
+
+            Toggle("Send Debug Logs on Error", isOn: $autoSendLogs)
+                .witnessSwitch()
+                .onChange(of: autoSendLogs) { _, _ in persist() }
+                .accessibilityIdentifier("settings.server_upload.logs")
+
+            if snap.isConfigured {
+                if snap.isUploading, let name = snap.activeBundleName {
+                    LabeledContent("Uploading") {
+                        Text("\(name) (\(Int((snap.progress * 100).rounded()))%)")
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                } else if let err = snap.lastError, !err.isEmpty {
+                    LabeledContent("Status") {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(WT.caution)
+                            .lineLimit(2)
+                    }
+                } else if let status = snap.lastStatus, !status.isEmpty {
+                    LabeledContent("Status") {
+                        Text(status)
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Button("Upload Pending Now") {
+                    persist()
+                    store.backend?.triggerServerUploadNow()
+                }
+                .disabled(snap.isUploading)
+                .accessibilityIdentifier("settings.server_upload.now")
+
+                Button(action: sendLogNow) {
+                    HStack {
+                        Text("Send Debug Log Now")
+                            .foregroundStyle(Color.primary)
+                        Spacer()
+                        if isSendingLog { ProgressView() }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .disabled(isSendingLog)
+                .accessibilityIdentifier("settings.server_upload.send_log")
+            }
+        } header: {
+            Text("Server Upload")
+        } footer: {
+            Text(deleteAfterVerify
+                ? "Uploads takes in the background and deletes the local copy only after the server verifies every file's SHA-256."
+                : "Optionally uploads finished takes in the background to your own server over Wi-Fi or Tailscale.")
+        }
+        .onAppear(perform: loadOnce)
+    }
+
+    private func loadOnce() {
+        guard !didLoad else { return }
+        didLoad = true
+        if let cfg = store.backend?.serverUploadConfig() {
+            serverURL = cfg.serverURL
+            autoUpload = cfg.autoUpload
+            deleteAfterVerify = cfg.deleteAfterVerify
+            autoSendLogs = cfg.autoSendLogsOnError
+        }
+        bearerToken = store.backend?.serverUploadToken() ?? ""
+    }
+
+    private func currentConfig() -> ServerUploadConfig {
+        ServerUploadConfig(
+            serverURL: serverURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            autoUpload: autoUpload,
+            deleteAfterVerify: deleteAfterVerify,
+            autoSendLogsOnError: autoSendLogs,
+            allowCellular: false
+        )
+    }
+
+    private func persist() {
+        guard didLoad else { return }
+        store.backend?.updateServerUploadConfig(currentConfig(), token: bearerToken)
+    }
+
+    private func runConnectionTest() {
+        persist()
+        isTesting = true
+        testResult = nil
+        let cfg = currentConfig()
+        let tok = bearerToken
+        Task { @MainActor in
+            defer { isTesting = false }
+            guard let res = await store.backend?.testServerUploadConnection(config: cfg, token: tok) else { return }
+            switch res {
+            case .success(let freeBytes):
+                if let freeBytes, freeBytes > 0 {
+                    testResult = "OK · \(Formatters.bytes(freeBytes)) free"
+                } else {
+                    testResult = "OK"
+                }
+                WT.hapticNotify(.success)
+            case .failure(let err):
+                testResult = err.localizedDescription
+                WT.hapticNotify(.error)
+            }
+        }
+    }
+
+    private func sendLogNow() {
+        persist()
+        isSendingLog = true
+        Task { @MainActor in
+            defer { isSendingLog = false }
+            guard let res = await store.backend?.sendDebugLogNow() else { return }
+            switch res {
+            case .success:
+                store.showToast("Debug log sent")
+                WT.hapticNotify(.success)
+            case .failure(let err):
+                store.showToast("Log upload failed: \(err.localizedDescription)")
+                WT.hapticNotify(.error)
+            }
+        }
+    }
 }
 
 // MARK: - Diagnostics

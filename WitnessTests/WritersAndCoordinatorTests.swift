@@ -410,4 +410,10 @@ struct WritersAndCoordinatorTests {
         #expect(afterStop.activeCount == 0)
         #expect(await coord.currentOwner == .none)
     }
+
+    @Test("SessionCoordinator default watchdog is 15s for slow ARKit-to-MultiCam handoffs")
+    func sessionCoordinatorDefaultWatchdog() async {
+        let coord = SessionCoordinator()
+        #expect(coord.watchdogTimeoutSeconds >= 15.0)
+    }
 }

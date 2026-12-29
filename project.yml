@@ -52,6 +52,8 @@ targets:
         NSSpeechRecognitionUsageDescription: To follow your voice through your script on-device.
         NSPhotoLibraryAddUsageDescription: To save videos you export, or a copy of each take, to Photos.
         NSLocalNetworkUsageDescription: To copy recordings to your computer, and load scripts from it, over your Wi-Fi when you start Send to Mac.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSBonjourServices:
           - _witness._tcp
         UIFileSharingEnabled: true

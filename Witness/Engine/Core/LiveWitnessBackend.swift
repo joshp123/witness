@@ -147,6 +147,7 @@ final class LiveWitnessBackend: WitnessBackend {
     private let roomPlan = RoomPlanEngine()
     private let hdriEngine: HDRIEngine
     private let offloadServer: OffloadServer
+    private let serverUploader = BackgroundUploader.shared
     #if targetEnvironment(simulator)
     let simulator: SimulatorEngine
     #endif
@@ -727,6 +728,7 @@ final class LiveWitnessBackend: WitnessBackend {
             await self.refreshScripts()
             Task { @MainActor [weak self] in await self?.refreshSpeechModelStatus() }
             await self.refreshLibrary()
+            self.serverUploader.resumePendingIfConfigured()
             self.refreshAudioRoute()
             self.reconcileIfStranded()
 
@@ -871,6 +873,12 @@ final class LiveWitnessBackend: WitnessBackend {
             recoveringBundlePaths.remove(key)
             if let report {
                 recovered.append(report)
+                if serverUploader.config.isConfigured && serverUploader.config.autoUpload {
+                    let rep = await ManifestEngine.generate(for: url)
+                    if rep.state == .valid {
+                        serverUploader.enqueueBundle(at: url)
+                    }
+                }
             }
         }
         if !recovered.isEmpty {
@@ -947,6 +955,7 @@ final class LiveWitnessBackend: WitnessBackend {
         }
 
         // Resume or refresh Wi-Fi offload server if it was active before backgrounding.
+        serverUploader.resumePendingIfConfigured()
         offloadStopTask?.cancel()
         offloadStopTask = nil
         if let resume = offloadResumeConfig {
@@ -3489,6 +3498,10 @@ final class LiveWitnessBackend: WitnessBackend {
 
     private func handleReconcileFailure(_ problem: SessionProblem, target: SessionOwner, rollback: SessionRollback?) {
         store.frameHub.clearAll()
+        let uploader = serverUploader
+        Task.detached(priority: .utility) {
+            _ = await uploader.uploadDebugLog(reason: "reconcile_failed")
+        }
 
         if let rollback {
             let currentSetup = store.setup
@@ -5810,8 +5823,10 @@ final class LiveWitnessBackend: WitnessBackend {
         let health = writeBundleInfo(b, unfinished: false)
         await b.journal?.commitAndClose(fields: ["health": health.grade.rawValue, "seconds": b.totalSeconds])
 
-        let shouldGenerateManifest = store.setup.files.computeManifest
+        let uploadEnabled = serverUploader.config.isConfigured && serverUploader.config.autoUpload
+        let shouldGenerateManifest = store.setup.files.computeManifest || uploadEnabled
         let manifestBundleURL = b.url
+        let uploader = serverUploader
         if !shouldGenerateManifest {
             await ManifestEngine.remove(for: manifestBundleURL)
         } else {
@@ -5819,7 +5834,13 @@ final class LiveWitnessBackend: WitnessBackend {
             // promptly; ManifestEngine.UpdateQueue serializes with any subsequent verify/copy/edit.
             let mfToken = beginBackgroundGuard(reason: "manifest-hash")
             Task(priority: .utility) { [weak self] in
-                _ = await ManifestEngine.generate(for: manifestBundleURL)
+                let rep = await ManifestEngine.generate(for: manifestBundleURL)
+                if rep.state == .valid && uploadEnabled {
+                    uploader.enqueueBundle(at: manifestBundleURL)
+                }
+                if uploader.config.isConfigured {
+                    _ = await uploader.uploadDebugLog(reason: "take_finalized")
+                }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.endBackgroundGuard(mfToken)
@@ -8721,6 +8742,33 @@ final class LiveWitnessBackend: WitnessBackend {
         startOffloadServer(requirePIN: requirePIN, pin: nil)
     }
 
+    func serverUploadConfig() -> ServerUploadConfig {
+        serverUploader.config
+    }
+
+    func serverUploadToken() -> String {
+        serverUploader.token
+    }
+
+    func updateServerUploadConfig(_ config: ServerUploadConfig, token: String?) {
+        serverUploader.updateConfig(config, token: token)
+        store.serverUpload = serverUploader.snapshot
+    }
+
+    func testServerUploadConnection(config: ServerUploadConfig, token: String) async -> Result<Int64?, Error> {
+        await serverUploader.testConnection(config: config, token: token)
+    }
+
+    func triggerServerUploadNow() {
+        let roots = storage.connectedRoots().map(\.url)
+        serverUploader.enqueueAll(in: roots)
+        store.serverUpload = serverUploader.snapshot
+    }
+
+    func sendDebugLogNow() async -> Result<Void, Error> {
+        await serverUploader.uploadDebugLog(reason: "manual", force: true)
+    }
+
     private func startOffloadServer(requirePIN: Bool, pin: String?) {
         offloadGeneration &+= 1
         let gen = offloadGeneration
@@ -9470,6 +9518,10 @@ final class LiveWitnessBackend: WitnessBackend {
                         self.handleReconcileFailure(problem, target: self.inFlightSessionTarget, rollback: reconcile.rollback)
                     } else {
                         self.store.sessionProblem = problem
+                        let uploader = self.serverUploader
+                        Task.detached(priority: .utility) {
+                            _ = await uploader.uploadDebugLog(reason: "session_error")
+                        }
                     }
                 } else if self.store.isSessionReady || (problem == nil && self.store.sessionProblem?.kind == .timedOut) {
                     // The stalled teardown has finished or the camera is running again.
@@ -9490,6 +9542,24 @@ final class LiveWitnessBackend: WitnessBackend {
             guard let self, !self.didInstallCoordinatorHandler else { return }
             await self.installCoordinatorStateHandler()
             self.didInstallCoordinatorHandler = true
+        }
+
+        store.serverUpload = serverUploader.snapshot
+        let activeBox = self.activeBundleURLBox
+        serverUploader.isBundleActive = { url in
+            guard let active = activeBox.withLock({ $0 }) else { return false }
+            return active.standardizedFileURL.resolvingSymlinksInPath().path
+                == url.standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        serverUploader.onSnapshotChange = { [weak self] snap in
+            Task { @MainActor [weak self] in
+                self?.store.serverUpload = snap
+            }
+        }
+        serverUploader.onBundleDeleted = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshLibrary()
+            }
         }
 
         offloadScriptsChangedBox.withLock { box in
@@ -10181,6 +10251,10 @@ final class LiveWitnessBackend: WitnessBackend {
         guard current else {
             logIgnoredTrouble()
             return
+        }
+        let uploader = serverUploader
+        Task.detached(priority: .utility) {
+            _ = await uploader.uploadDebugLog(reason: "engine_trouble")
         }
         if case .recordingFailed(let detail) = trouble {
             if !stoppingTake { store.showToast(detail) }

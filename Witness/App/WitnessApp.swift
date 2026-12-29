@@ -33,6 +33,14 @@ final class WitnessAppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        BackgroundUploader.shared.handleBackgroundEvents(identifier: identifier, completionHandler: completionHandler)
+    }
+
     @MainActor
     static func setOrientationLocked(_ locked: Bool, current: UIInterfaceOrientation) {
         let target: UIInterfaceOrientationMask

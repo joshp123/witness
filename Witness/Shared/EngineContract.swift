@@ -190,6 +190,12 @@ protocol WitnessBackend: AnyObject {
     func selectStorageTarget(id: String)
     func benchmarkStorageTarget(id: String) async -> Double?
     func setOffloadServer(enabled: Bool, requirePIN: Bool)
+    func serverUploadConfig() -> ServerUploadConfig
+    func serverUploadToken() -> String
+    func updateServerUploadConfig(_ config: ServerUploadConfig, token: String?)
+    func testServerUploadConnection(config: ServerUploadConfig, token: String) async -> Result<Int64?, Error>
+    func triggerServerUploadNow()
+    func sendDebugLogNow() async -> Result<Void, Error>
     #if DEBUG || targetEnvironment(simulator)
     func seedDemoBundlesIfNeeded(force: Bool) async
     #endif
@@ -516,6 +522,7 @@ final class WitnessStore {
     var exportProgress: ExportProgress?
     var storageTargets: [StorageTarget] = []
     var offload = OffloadStatus()
+    var serverUpload = ServerUploadSnapshot()
     var recoveries: [RecoveryReport] = []
     var manifestProgress: [String: ManifestReport] = [:]
 
