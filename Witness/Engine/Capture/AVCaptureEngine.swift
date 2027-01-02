@@ -607,6 +607,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Cap front TrueDepth to 15 fps so continuous capture stays below the TrueDepth IR projector's
+    /// ~51.7% duty-cycle limit (~46.9 s ON / ~43.8 s OFF at 30 fps) while aligning cleanly to 30/60 fps video.
+    static let defaultFaceDepthMaxFPS: Double = 15.0
+
     private struct SharedState {
         var setup = Setup()
         var effectiveSetup = Setup()
@@ -621,6 +625,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var eyes: [Role: Eye] = [:]
         var faceDepthOut: AVCaptureDepthDataOutput?
         var roomDepthOut: AVCaptureDepthDataOutput?
+        var faceDepthNominalFPS: Double = AVCaptureEngine.defaultFaceDepthMaxFPS
         var micPrimary: AVCaptureAudioDataOutput?
         var micSecondary: AVCaptureAudioDataOutput?
         var audio = AudioRuntime()
@@ -1313,23 +1318,36 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         guard initial.running else { throw CaptureError.notReady }
         guard !initial.recording else { throw CaptureError.alreadyRecording }
 
-        // Ensure FOA is actually delivering audio; if silent, fall back for THIS SESSION ONLY (never UserDefaults).
-        try await verifyFOAOrFallbackForSession()
+        // Wake front TrueDepth before exposure settling and take creation so any 1-frame
+        // hardware resume discontinuity lands in preview rather than inside the take.
+        await runOnSessionQueueVoid {
+            self.setFaceDepthEnabledOnQueue(true)
+        }
 
-        // Settle & lock exposure/WB/focus when configured for `.held` (or lock secondary in `.hand`).
-        await prepareExposureForTake()
+        do {
+            // Ensure FOA is actually delivering audio; if silent, fall back for THIS SESSION ONLY (never UserDefaults).
+            try await verifyFOAOrFallbackForSession()
 
-        try await runOnSessionQueue {
-            try self.beginTakeOnQueue(
-                bundleURL: bundleURL,
-                takeDir: takeDir,
-                audioDir: audioDir,
-                pressedHost: pressedHost,
-                backRotation: backRotation,
-                rotationSource: rotationSource,
-                journal: journal,
-                isInternalStorage: isInternalStorage
-            )
+            // Settle & lock exposure/WB/focus when configured for `.held` (or lock secondary in `.hand`).
+            await prepareExposureForTake()
+
+            try await runOnSessionQueue {
+                try self.beginTakeOnQueue(
+                    bundleURL: bundleURL,
+                    takeDir: takeDir,
+                    audioDir: audioDir,
+                    pressedHost: pressedHost,
+                    backRotation: backRotation,
+                    rotationSource: rotationSource,
+                    journal: journal,
+                    isInternalStorage: isInternalStorage
+                )
+            }
+        } catch {
+            await runOnSessionQueueVoid {
+                self.setFaceDepthEnabledOnQueue(false)
+            }
+            throw error
         }
         #endif
     }
@@ -1435,6 +1453,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 wasDaylight: take.wasDaylight,
                 lastReading: self.latestReading
             )
+        }
+
+        // Pause front TrueDepth immediately once detached so idle preview never burns its IR duty budget.
+        sessionQueue.async { [weak self] in
+            self?.setFaceDepthEnabledOnQueue(false)
         }
 
         // Drain in-flight media callbacks before closing their writers.
@@ -2461,6 +2484,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             s.eyes = outcome.eyes
             s.faceDepthOut = outcome.faceDepthOut
             s.roomDepthOut = outcome.roomDepthOut
+            s.faceDepthNominalFPS = outcome.faceDepthNominalFPS
             s.micPrimary = outcome.micPrimary
             s.micSecondary = outcome.micSecondary
             s.audio = outcome.audio
@@ -2982,6 +3006,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var eyes: [Role: Eye] = [:]
         var faceDepthOut = AVCaptureDepthDataOutput()
         var roomDepthOut = AVCaptureDepthDataOutput()
+        var faceDepthNominalFPS: Double = AVCaptureEngine.defaultFaceDepthMaxFPS
         var micPrimary = AVCaptureAudioDataOutput()
         var micSecondary = AVCaptureAudioDataOutput()
         var audioInput: AVCaptureDeviceInput?
@@ -3213,10 +3238,27 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         }
                         depthFmtApplied = ok && device.activeDepthDataFormat == depthFmt
                         if depthFmtApplied, !depthFmt.videoSupportedFrameRateRanges.isEmpty {
-                            let depthDur = Self.clampedFrameDuration(forFPS: min(30.0, effectiveWant.fps), format: depthFmt)
+                            let targetDepthFPS = role == .face
+                                ? min(Self.defaultFaceDepthMaxFPS, effectiveWant.fps)
+                                : min(30.0, effectiveWant.fps)
+                            let depthDur = Self.clampedFrameDuration(forFPS: targetDepthFPS, format: depthFmt)
                             softLeaf("device.activeDepthMinDur.\(role.rawValue)", onError: { AppLogger.warn("capture", $0) }) {
                                 device.activeDepthDataMinFrameDuration = depthDur
                             }
+                            let appliedSec = CMTimeGetSeconds(device.activeDepthDataMinFrameDuration)
+                            let resolvedFPS = (appliedSec.isFinite && appliedSec > 0)
+                                ? (1.0 / appliedSec)
+                                : targetDepthFPS
+                            if role == .face {
+                                outcome.faceDepthNominalFPS = resolvedFPS
+                            }
+                            let rangesText = depthFmt.videoSupportedFrameRateRanges
+                                .map { "\(String(format: "%.0f", $0.minFrameRate))-\(String(format: "%.0f", $0.maxFrameRate))fps" }
+                                .joined(separator: ",")
+                            AppLogger.info(
+                                "capture",
+                                "\(role.rawValue) depth configured: target=\(String(format: "%.1f", targetDepthFPS))fps applied=\(String(format: "%.1f", resolvedFPS))fps ranges=[\(rangesText)]"
+                            )
                         }
                     } catch {
                         AppLogger.warn("capture", "depth lockForConfiguration failed for \(role.rawValue): \(error.localizedDescription)")
@@ -3228,6 +3270,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                             depthOut.isFilteringEnabled = false
                             depthOut.alwaysDiscardsLateDepthData = true
                             depthOut.setDelegate(self, callbackQueue: depthQueue)
+                            // Keep front TrueDepth paused during idle preview so framing/teleprompter time
+                            // does not consume the IR projector duty-cycle window before Record is tapped.
+                            if role == .face {
+                                softLeaf("depth.idleDisable.face") { dc.isEnabled = false }
+                            }
                             depthConnected = true
                         } else {
                             softLeaf("session.rmDepthOut.\(role.rawValue)") { s.removeOutput(depthOut) }
@@ -4900,8 +4947,27 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             return (st.latestPressure, prev != st.latestPressure)
         }
         if changed {
+            AppLogger.info(
+                "capture",
+                "device pressure (\(key)) -> \(snap.level) [\(snap.factors.isEmpty ? "none" : snap.factors.joined(separator: ","))]"
+            )
             onPressureChanged?(snap)
         }
+    }
+
+    private func setFaceDepthEnabledOnQueue(_ enabled: Bool) {
+        let faceDepthOut = stateLock.withLockUnchecked { s -> AVCaptureDepthDataOutput? in
+            if !enabled {
+                s.latestFaceDepth = nil
+                s.latestFaceDepthHost = 0
+            }
+            return s.faceDepthOut
+        }
+        guard let conn = faceDepthOut?.connection(with: .depthData), conn.isEnabled != enabled else { return }
+        softLeaf("depth.connection.\(enabled ? "enable" : "disable").face", onError: { AppLogger.warn("capture", $0) }) {
+            conn.isEnabled = enabled
+        }
+        AppLogger.info("capture", "face_depth connection \(enabled ? "enabled" : "paused (idle preview)")")
     }
 
     private func clearCandidateDelegates(_ outcome: CandidateOutcome) {
